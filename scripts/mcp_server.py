@@ -37,6 +37,10 @@ TOOLS: list[dict[str, Any]] = [
                     "enum": ["app", "cli", "ide", "unknown"],
                     "description": "按任务来源筛选（可选）。",
                 },
+                "node": {
+                    "type": "string",
+                    "description": "按节点筛选（例如 win、mac，可选）。",
+                },
                 "limit": {
                     "type": "integer",
                     "description": "最多返回的任务数量（默认 30，最大 200）。",
@@ -95,7 +99,11 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "target": {
                     "type": "string",
-                    "description": "目标任务的 conversationId / 别名（targetType='task' 时），或频道名（targetType='channel' 时）；broadcast 时可留空或填 '*'。",
+                    "description": "目标任务的 conversationId / 别名（支持 <node>:<id或别名> 如 mac:ios-build，targetType='task' 时），或频道名（targetType='channel' 时）；broadcast 时可留空或填 '*'。",
+                },
+                "targetNode": {
+                    "type": "string",
+                    "description": "可选：显式指定目标机器节点名（例如 mac、win）；省略时自动根据目标任务所在节点或前缀推断。",
                 },
                 "body": {
                     "type": "string",
@@ -206,9 +214,10 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         tasks = bus_core.list_tasks(
             only_running=bool(args.get("onlyRunning", False)),
             source=args.get("source"),
+            node=args.get("node"),
             limit=int(args.get("limit", 30) or 30),
         )
-        return {"count": len(tasks), "tasks": tasks}
+        return {"localNode": bus_core.get_local_node_id(), "count": len(tasks), "tasks": tasks}
 
     if name == "register_task":
         conv_id = str(args.get("conversationId") or "").strip()
@@ -235,6 +244,7 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             priority=str(args.get("priority") or "normal"),
             metadata=args.get("metadata") if isinstance(args.get("metadata"), dict) else None,
             auto_wake=bool(args.get("autoWake", True)),
+            target_node=args.get("targetNode"),
         )
 
     if name == "check_messages":

@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "task-bus-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-03-01",
+  "workers_dev": true,
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "TASK_BUS_RELAY",
+        "class_name": "TaskBusRelay"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["TaskBusRelay"]
+    }
+  ]
+}

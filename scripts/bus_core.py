@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import shutil
 import sqlite3
 import subprocess
@@ -12,9 +13,15 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+import relay_client
+
 DEFAULT_TTL_SECONDS = 7 * 24 * 3600
 RUNNING_FRESH_SECONDS = 120
 WAKE_COOLDOWN_SECONDS = 10
+
+
+def get_local_node_id() -> str:
+    return relay_client.load_relay_config()["nodeId"]
 
 
 def get_data_dir() -> str:
@@ -319,6 +326,32 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             ON deliveries(recipient_id, status);
         """
     )
+    _migrate_schema(conn)
+
+
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    local_node = get_local_node_id()
+    task_cols = {
+        str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)").fetchall()
+    }
+    if "node_id" not in task_cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN node_id TEXT NOT NULL DEFAULT ''")
+        conn.execute("UPDATE tasks SET node_id = ? WHERE node_id = ''", (local_node,))
+    else:
+        conn.execute("UPDATE tasks SET node_id = ? WHERE node_id = ''", (local_node,))
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_node ON tasks(node_id)")
+
+    msg_cols = {
+        str(r["name"]) for r in conn.execute("PRAGMA table_info(messages)").fetchall()
+    }
+    if "from_node" not in msg_cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN from_node TEXT NOT NULL DEFAULT ''")
+    if "target_node" not in msg_cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN target_node TEXT NOT NULL DEFAULT ''")
+    if "relay_status" not in msg_cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN relay_status TEXT NOT NULL DEFAULT 'local'")
+    if "relay_transport" not in msg_cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN relay_transport TEXT NOT NULL DEFAULT ''")
 
 
 def _normalize_list(values: Any) -> list[str]:
@@ -369,13 +402,14 @@ def upsert_task_heartbeat(
             conn.execute(
                 """
                 INSERT INTO tasks (
-                    conversation_id, alias, source, status, cwd, workspace_paths,
+                    conversation_id, node_id, alias, source, status, cwd, workspace_paths,
                     model_name, last_user_input, subscriptions, last_event,
                     registered_at, last_seen_at, last_wake_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
+                    get_local_node_id(),
                     None,
                     source or "unknown",
                     status,
@@ -405,12 +439,13 @@ def upsert_task_heartbeat(
             conn.execute(
                 """
                 UPDATE tasks
-                SET source = ?, status = ?, cwd = ?, workspace_paths = ?,
+                SET node_id = ?, source = ?, status = ?, cwd = ?, workspace_paths = ?,
                     model_name = ?, last_user_input = ?, last_event = ?,
                     last_seen_at = ?, updated_at = ?
                 WHERE conversation_id = ?
                 """,
                 (
+                    get_local_node_id(),
                     new_source,
                     status,
                     new_cwd,
@@ -478,13 +513,14 @@ def register_task(
             conn.execute(
                 """
                 INSERT INTO tasks (
-                    conversation_id, alias, source, status, cwd, workspace_paths,
+                    conversation_id, node_id, alias, source, status, cwd, workspace_paths,
                     model_name, last_user_input, subscriptions, last_event,
                     registered_at, last_seen_at, last_wake_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     conversation_id,
+                    get_local_node_id(),
                     cleaned_alias,
                     source or "unknown",
                     "running",
@@ -504,11 +540,12 @@ def register_task(
             conn.execute(
                 """
                 UPDATE tasks
-                SET alias = ?, subscriptions = ?, source = ?, cwd = ?,
+                SET node_id = ?, alias = ?, subscriptions = ?, source = ?, cwd = ?,
                     last_seen_at = ?, updated_at = ?
                 WHERE conversation_id = ?
                 """,
                 (
+                    get_local_node_id(),
                     cleaned_alias,
                     json.dumps(new_subs, ensure_ascii=False),
                     source if (source and source != "unknown") else row["source"],
@@ -531,8 +568,16 @@ def _task_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     effective_status = row["status"]
     if effective_status == "running" and age > RUNNING_FRESH_SECONDS:
         effective_status = "idle"
+    node_id = ""
+    try:
+        node_id = str(row["node_id"] or "")
+    except Exception:
+        node_id = ""
+    local_node = get_local_node_id()
     return {
         "conversationId": row["conversation_id"],
+        "nodeId": node_id or local_node,
+        "isRemote": bool(node_id and node_id != local_node),
         "alias": row["alias"] or "",
         "source": row["source"],
         "status": effective_status,
@@ -552,6 +597,7 @@ def list_tasks(
     *,
     only_running: bool = False,
     source: str | None = None,
+    node: str | None = None,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
     with _connect() as conn:
@@ -564,31 +610,166 @@ def list_tasks(
     if source:
         s = source.strip().lower()
         result = [t for t in result if t["source"].lower() == s]
+    if node:
+        n = node.strip().lower()
+        result = [t for t in result if str(t.get("nodeId") or "").lower() == n]
     return result
 
 
-def resolve_task(conn: sqlite3.Connection, target: str) -> sqlite3.Row | None:
+def export_local_tasks(limit: int = 80) -> list[dict[str, Any]]:
+    local_node = get_local_node_id()
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM tasks
+            WHERE node_id = ? OR node_id = ''
+            ORDER BY last_seen_at DESC
+            LIMIT ?
+            """,
+            (local_node, max(1, min(limit, 200))),
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = _task_row_to_dict(r)
+        out.append(
+            {
+                "conversationId": d["conversationId"],
+                "alias": d["alias"],
+                "source": d["source"],
+                "status": d["status"],
+                "cwd": d["cwd"],
+                "modelName": d["modelName"],
+                "lastUserInput": d["lastUserInput"],
+                "subscriptions": d["subscriptions"],
+                "lastSeenAt": float(r["last_seen_at"] or 0.0),
+                "updatedAt": d["updatedAt"],
+            }
+        )
+    return out
+
+
+def upsert_remote_tasks(peer_tasks: list[dict[str, Any]]) -> int:
+    if not peer_tasks:
+        return 0
+    local_node = get_local_node_id()
+    now = time.time()
+    count = 0
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for t in peer_tasks:
+            node_id = str(t.get("nodeId") or "").strip()
+            cid = str(t.get("conversationId") or "").strip()
+            if not node_id or node_id == local_node or not cid:
+                continue
+            existing = conn.execute(
+                "SELECT node_id FROM tasks WHERE conversation_id = ?", (cid,)
+            ).fetchone()
+            if existing and str(existing["node_id"] or "") == local_node:
+                continue
+            alias = str(t.get("alias") or "").strip() or None
+            source = str(t.get("source") or "unknown").strip()
+            status = str(t.get("status") or "idle").strip()
+            cwd = str(t.get("cwd") or "").strip()
+            model_name = str(t.get("modelName") or "").strip()
+            last_input = str(t.get("lastUserInput") or "")[:240]
+            subs = json.dumps(_normalize_list(t.get("subscriptions")), ensure_ascii=False)
+            last_seen = float(t.get("lastSeenAt") or now)
+            updated_at = str(t.get("updatedAt") or utc_now_iso())
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        conversation_id, node_id, alias, source, status, cwd, workspace_paths,
+                        model_name, last_user_input, subscriptions, last_event,
+                        registered_at, last_seen_at, last_wake_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, 'remote_sync', ?, ?, 0, ?)
+                    """,
+                    (
+                        cid,
+                        node_id,
+                        alias,
+                        source,
+                        status,
+                        cwd,
+                        model_name,
+                        last_input,
+                        subs,
+                        last_seen,
+                        last_seen,
+                        updated_at,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET node_id = ?, alias = ?, source = ?, status = ?, cwd = ?,
+                        model_name = ?, last_user_input = ?, subscriptions = ?,
+                        last_event = 'remote_sync', last_seen_at = ?, updated_at = ?
+                    WHERE conversation_id = ?
+                    """,
+                    (
+                        node_id,
+                        alias,
+                        source,
+                        status,
+                        cwd,
+                        model_name,
+                        last_input,
+                        subs,
+                        last_seen,
+                        updated_at,
+                        cid,
+                    ),
+                )
+            count += 1
+        conn.execute("COMMIT")
+    return count
+
+
+def _split_node_target(target: str) -> tuple[str | None, str]:
+    s = (target or "").strip()
+    if ":" in s:
+        prefix, rest = s.split(":", 1)
+        prefix = prefix.strip()
+        rest = rest.strip()
+        # Avoid splitting Windows paths or UUIDs (UUIDs don't contain ':')
+        if prefix and rest and len(prefix) <= 32 and " " not in prefix:
+            return prefix, rest
+    return None, s
+
+
+def resolve_task(
+    conn: sqlite3.Connection,
+    target: str,
+    *,
+    node_id: str | None = None,
+) -> sqlite3.Row | None:
     target = target.strip()
     if not target:
         return None
+    node_clause = " AND node_id = ?" if node_id else ""
+    node_params: tuple[Any, ...] = (node_id,) if node_id else ()
+
     # 1. Exact conversation_id match
     row = conn.execute(
-        "SELECT * FROM tasks WHERE conversation_id = ?", (target,)
+        f"SELECT * FROM tasks WHERE conversation_id = ?{node_clause}",
+        (target, *node_params),
     ).fetchone()
     if row:
         return row
     # 2. Exact alias match (case-insensitive)
     row = conn.execute(
-        "SELECT * FROM tasks WHERE alias COLLATE NOCASE = ? ORDER BY last_seen_at DESC LIMIT 1",
-        (target,),
+        f"SELECT * FROM tasks WHERE alias COLLATE NOCASE = ?{node_clause} ORDER BY last_seen_at DESC LIMIT 1",
+        (target, *node_params),
     ).fetchone()
     if row:
         return row
     # 3. Unique prefix match on conversation_id (at least 6 chars)
     if len(target) >= 6:
         rows = conn.execute(
-            "SELECT * FROM tasks WHERE conversation_id LIKE ? ORDER BY last_seen_at DESC LIMIT 2",
-            (target + "%",),
+            f"SELECT * FROM tasks WHERE conversation_id LIKE ?{node_clause} ORDER BY last_seen_at DESC LIMIT 2",
+            (target + "%", *node_params),
         ).fetchall()
         if len(rows) == 1:
             return rows[0]
@@ -714,6 +895,25 @@ def _wake_cli_task(
         return {"woken": False, "reason": f"spawn_failed: {exc}"}
 
 
+def _notify_macos_if_needed(from_label: str, subject: str, target_id: str) -> None:
+    if platform.system().lower() != "darwin":
+        return
+    try:
+        title = "Antigravity Task Message Bus"
+        body_text = f"收到来自 {from_label} 的跨机消息" + (f"（{subject}）" if subject else "")
+        body_text = body_text.replace("\\", "\\\\").replace('"', '\\"')
+        script = f'display notification "{body_text}" with title "{title}" subtitle "会话 {target_id[:8]}"'
+        subprocess.Popen(
+            ["osascript", "-e", script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+    except Exception:
+        pass
+
+
 def send_message(
     *,
     from_conversation_id: str,
@@ -725,6 +925,7 @@ def send_message(
     metadata: dict[str, Any] | None = None,
     auto_wake: bool = True,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    target_node: str | None = None,
 ) -> dict[str, Any]:
     body = (body or "").strip()
     if not body:
@@ -736,14 +937,25 @@ def send_message(
     if priority not in ("normal", "urgent"):
         priority = "normal"
 
+    local_node = get_local_node_id()
+    relay_cfg = relay_client.load_relay_config()
     now = time.time()
     now_iso = utc_now_iso()
     expires_at = now + max(60, int(ttl_seconds or DEFAULT_TTL_SECONDS))
     msg_uuid = str(uuid.uuid4())
 
     wake_action: dict[str, Any] = {"attempted": False, "mode": "queued"}
+    explicit_node = (target_node or "").strip() or None
     resolved_target_id = target.strip()
+    if target_type == "task" and not explicit_node:
+        parsed_node, parsed_target = _split_node_target(resolved_target_id)
+        if parsed_node:
+            explicit_node = parsed_node
+            resolved_target_id = parsed_target
+
     target_row_dict: dict[str, Any] | None = None
+    effective_target_node = explicit_node or local_node
+    is_remote_direct = False
 
     with _connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -758,42 +970,58 @@ def send_message(
         if target_type == "task":
             if not resolved_target_id:
                 raise ValueError("target is required when target_type='task'")
-            target_row = resolve_task(conn, resolved_target_id)
-            if target_row is None:
+            target_row = resolve_task(conn, resolved_target_id, node_id=explicit_node)
+            if target_row is not None:
+                row_node = str(target_row["node_id"] or "") or local_node
+                effective_target_node = explicit_node or row_node
+                resolved_target_id = target_row["conversation_id"]
+                target_row_dict = _task_row_to_dict(target_row)
+            elif explicit_node and explicit_node != local_node:
+                effective_target_node = explicit_node
+            else:
+                effective_target_node = local_node
                 inferred_src = infer_unregistered_source(resolved_target_id)
                 if inferred_src in ("app", "cli"):
                     conn.execute(
                         """
                         INSERT INTO tasks (
-                            conversation_id, alias, source, status, cwd, workspace_paths,
+                            conversation_id, node_id, alias, source, status, cwd, workspace_paths,
                             model_name, last_user_input, subscriptions, last_event,
                             registered_at, last_seen_at, last_wake_at, updated_at
-                        ) VALUES (?, NULL, ?, 'idle', '', '[]', '', '', '[]', 'inferred', ?, 0, 0, ?)
+                        ) VALUES (?, ?, NULL, ?, 'idle', '', '[]', '', '', '[]', 'inferred', ?, 0, 0, ?)
                         """,
-                        (resolved_target_id, inferred_src, now, now_iso),
+                        (resolved_target_id, local_node, inferred_src, now, now_iso),
                     )
                     target_row = conn.execute(
                         "SELECT * FROM tasks WHERE conversation_id = ?",
                         (resolved_target_id,),
                     ).fetchone()
-            if target_row is not None:
-                resolved_target_id = target_row["conversation_id"]
-                target_row_dict = _task_row_to_dict(target_row)
+                    if target_row is not None:
+                        target_row_dict = _task_row_to_dict(target_row)
+            is_remote_direct = effective_target_node != local_node
             target_value = resolved_target_id
         elif target_type == "channel":
             if not resolved_target_id:
                 raise ValueError("target (channel name) is required when target_type='channel'")
             target_value = resolved_target_id
+            effective_target_node = explicit_node or ("*" if relay_cfg.get("enabled") else local_node)
         else:
             target_value = "*"
+            effective_target_node = explicit_node or ("*" if relay_cfg.get("enabled") else local_node)
+
+        should_relay_push = bool(relay_cfg.get("enabled")) and (
+            is_remote_direct or (target_type in ("channel", "broadcast") and effective_target_node != local_node)
+        )
+        initial_relay_status = "pending_push" if should_relay_push else "local"
 
         cur = conn.execute(
             """
             INSERT INTO messages (
                 msg_uuid, from_conversation_id, from_alias, target_type, target_value,
                 priority, subject, body, metadata, created_at, created_at_iso,
-                expires_at, wake_requested, wake_result
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                expires_at, wake_requested, wake_result,
+                from_node, target_node, relay_status, relay_transport
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 msg_uuid,
@@ -810,11 +1038,15 @@ def send_message(
                 expires_at,
                 1 if auto_wake else 0,
                 "",
+                local_node,
+                effective_target_node,
+                initial_relay_status,
+                "",
             ),
         )
         msg_id = int(cur.lastrowid)
 
-        if target_type == "task":
+        if target_type == "task" and not is_remote_direct:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO deliveries (msg_id, recipient_id, status)
@@ -826,7 +1058,13 @@ def send_message(
         should_wake_cli = False
         should_wake_app = False
         wake_cwd = ""
-        if target_type == "task":
+        if is_remote_direct:
+            wake_action = {
+                "attempted": False,
+                "mode": "remote_pending_push",
+                "targetNode": effective_target_node,
+            }
+        elif target_type == "task":
             if target_row is None:
                 wake_action = {
                     "attempted": False,
@@ -942,10 +1180,67 @@ def send_message(
                 (json.dumps(wake_action, ensure_ascii=False), msg_id),
             )
 
+    if should_relay_push:
+        relay_payload = {
+            "msgUuid": msg_uuid,
+            "fromNode": local_node,
+            "fromConversationId": from_conversation_id or "external",
+            "fromAlias": from_alias,
+            "targetNode": effective_target_node,
+            "targetType": target_type,
+            "targetValue": target_value,
+            "priority": priority,
+            "subject": (subject or "").strip(),
+            "body": body,
+            "metadata": metadata or {},
+            "autoWake": bool(auto_wake),
+            "createdAt": now,
+            "createdAtIso": now_iso,
+            "ttlSeconds": max(60, int(ttl_seconds or DEFAULT_TTL_SECONDS)),
+        }
+        relay_res = relay_client.deliver_remote_message(relay_payload, relay_cfg)
+        if relay_res.get("ok"):
+            transport = str(relay_res.get("transport") or "cloudflare")
+            remote_delivery = {
+                "attempted": True,
+                "mode": f"remote_delivered_{transport}",
+                "targetNode": effective_target_node,
+                "transport": transport,
+                "relayResult": relay_res,
+            }
+            if is_remote_direct:
+                wake_action = remote_delivery
+            else:
+                wake_action["remoteRelay"] = remote_delivery
+            with _connect() as conn:
+                conn.execute(
+                    "UPDATE messages SET relay_status = 'pushed', relay_transport = ?, wake_result = ? WHERE id = ?",
+                    (transport, json.dumps(wake_action, ensure_ascii=False), msg_id),
+                )
+        else:
+            remote_delivery = {
+                "attempted": True,
+                "mode": "remote_queued_retry",
+                "targetNode": effective_target_node,
+                "error": relay_res.get("reason") or "relay_failed",
+                "note": "跨机发送暂时失败，消息已持久化，后台 relay_daemon 会自动重试投递。",
+            }
+            if is_remote_direct:
+                wake_action = remote_delivery
+            else:
+                wake_action["remoteRelay"] = remote_delivery
+            with _connect() as conn:
+                conn.execute(
+                    "UPDATE messages SET wake_result = ? WHERE id = ?",
+                    (json.dumps(wake_action, ensure_ascii=False), msg_id),
+                )
+
     return {
         "ok": True,
         "messageId": msg_id,
         "messageUuid": msg_uuid,
+        "fromNode": local_node,
+        "targetNode": effective_target_node,
         "targetType": target_type,
         "target": target_value,
         "targetInfo": target_row_dict,
@@ -1061,9 +1356,14 @@ def _msg_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         meta = json.loads(row["metadata"] or "{}")
     except Exception:
         meta = {}
+    keys = set(row.keys())
     return {
         "id": int(row["id"]),
         "messageUuid": row["msg_uuid"],
+        "fromNode": row["from_node"] if "from_node" in keys else "",
+        "targetNode": row["target_node"] if "target_node" in keys else "",
+        "relayStatus": row["relay_status"] if "relay_status" in keys else "local",
+        "relayTransport": row["relay_transport"] if "relay_transport" in keys else "",
         "fromConversationId": row["from_conversation_id"],
         "fromAlias": row["from_alias"] or "",
         "targetType": row["target_type"],
@@ -1130,6 +1430,7 @@ def get_message_history(
 def format_injected_messages(messages: list[dict[str, Any]], via_event: str) -> str:
     if not messages:
         return ""
+    local_node = get_local_node_id()
     lines = [
         f"[task-message-bus] 你收到了 {len(messages)} 条来自其他独立任务的主动投递消息（触发时机：{via_event}）："
     ]
@@ -1137,6 +1438,11 @@ def format_injected_messages(messages: list[dict[str, Any]], via_event: str) -> 
         sender = m["fromConversationId"]
         if m.get("fromAlias"):
             sender = f"{m['fromAlias']} ({sender})"
+        from_node = str(m.get("fromNode") or "").strip()
+        if from_node and from_node != local_node:
+            transport = str(m.get("relayTransport") or "").strip()
+            t_tag = f", via {transport}" if transport else ""
+            sender = f"[节点 {from_node}{t_tag}] {sender}"
         scope = (
             "点对点"
             if m["targetType"] == "task"
@@ -1151,7 +1457,7 @@ def format_injected_messages(messages: list[dict[str, Any]], via_event: str) -> 
             f"内容:\n{m['body']}"
         )
     lines.append(
-        "\n请结合当前任务上下文及时处理上述消息；如需回复，可使用 task-message-bus 的 send_task_message 工具（目标填写发件任务的 conversationId 或别名）。"
+        "\n请结合当前任务上下文及时处理上述消息；如需回复，可使用 task-message-bus 的 send_task_message 工具（跨机回复可直接填发件任务的 conversationId，或使用 `<节点名>:<别名/ID>` 格式如 `win:...` / `mac:...`）。"
     )
     return "\n".join(lines)
 
@@ -1301,4 +1607,278 @@ def wake_task(
             )
 
     return {"ok": True, "target": target_id, "messageId": latest_msg_id, "delivery": delivery}
+
+
+def ingest_remote_message(
+    remote_msg: dict[str, Any],
+    *,
+    via_transport: str = "cloudflare",
+) -> dict[str, Any]:
+    """Ingest a message received from a peer node (via LAN direct or Cloudflare relay)."""
+    msg_uuid = str(remote_msg.get("msgUuid") or remote_msg.get("messageUuid") or "").strip()
+    if not msg_uuid:
+        msg_uuid = str(uuid.uuid4())
+    from_node = str(remote_msg.get("fromNode") or "remote").strip()
+    from_conv_id = str(remote_msg.get("fromConversationId") or "external").strip()
+    from_alias = str(remote_msg.get("fromAlias") or "").strip()
+    target_type = str(remote_msg.get("targetType") or "task").strip().lower()
+    if target_type not in ("task", "channel", "broadcast"):
+        target_type = "task"
+    raw_target = str(remote_msg.get("targetValue") or remote_msg.get("target") or "").strip()
+    priority = "urgent" if str(remote_msg.get("priority") or "").lower() == "urgent" else "normal"
+    subject = str(remote_msg.get("subject") or "").strip()
+    body = str(remote_msg.get("body") or "").strip()
+    if not body:
+        return {"ok": False, "error": "empty_body"}
+
+    metadata = remote_msg.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+    auto_wake = bool(remote_msg.get("autoWake", True))
+    now = time.time()
+    created_at = float(remote_msg.get("createdAt") or now)
+    created_at_iso = str(remote_msg.get("createdAtIso") or utc_now_iso())
+    ttl = max(60, int(remote_msg.get("ttlSeconds") or DEFAULT_TTL_SECONDS))
+    expires_at = now + ttl
+    local_node = get_local_node_id()
+
+    should_wake_cli = False
+    should_wake_app = False
+    wake_cwd = ""
+    wake_action: dict[str, Any] = {"attempted": False, "mode": "remote_ingested"}
+    resolved_target_id = raw_target
+
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+
+        existing = conn.execute(
+            "SELECT id, wake_result FROM messages WHERE msg_uuid = ?", (msg_uuid,)
+        ).fetchone()
+        if existing is not None:
+            conn.execute("COMMIT")
+            return {
+                "ok": True,
+                "duplicate": True,
+                "messageId": int(existing["id"]),
+                "msgUuid": msg_uuid,
+            }
+
+        target_row: sqlite3.Row | None = None
+        if target_type == "task":
+            # Strip optional "<local_node>:" prefix if present
+            p_node, p_rest = _split_node_target(resolved_target_id)
+            if p_node and p_node.lower() == local_node.lower():
+                resolved_target_id = p_rest
+
+            target_row = resolve_task(conn, resolved_target_id, node_id=local_node)
+            if target_row is None:
+                inferred_src = infer_unregistered_source(resolved_target_id)
+                if inferred_src in ("app", "cli"):
+                    conn.execute(
+                        """
+                        INSERT INTO tasks (
+                            conversation_id, node_id, alias, source, status, cwd, workspace_paths,
+                            model_name, last_user_input, subscriptions, last_event,
+                            registered_at, last_seen_at, last_wake_at, updated_at
+                        ) VALUES (?, ?, NULL, ?, 'idle', '', '[]', '', '', '[]', 'inferred', ?, 0, 0, ?)
+                        """,
+                        (resolved_target_id, local_node, inferred_src, now, utc_now_iso()),
+                    )
+                    target_row = conn.execute(
+                        "SELECT * FROM tasks WHERE conversation_id = ?",
+                        (resolved_target_id,),
+                    ).fetchone()
+            if target_row is not None:
+                resolved_target_id = target_row["conversation_id"]
+            target_value = resolved_target_id
+        elif target_type == "channel":
+            target_value = raw_target or "general"
+        else:
+            target_value = "*"
+
+        cur = conn.execute(
+            """
+            INSERT INTO messages (
+                msg_uuid, from_conversation_id, from_alias, target_type, target_value,
+                priority, subject, body, metadata, created_at, created_at_iso,
+                expires_at, wake_requested, wake_result,
+                from_node, target_node, relay_status, relay_transport
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                msg_uuid,
+                from_conv_id,
+                from_alias,
+                target_type,
+                target_value,
+                priority,
+                subject,
+                body,
+                json.dumps(metadata, ensure_ascii=False),
+                created_at,
+                created_at_iso,
+                expires_at,
+                1 if auto_wake else 0,
+                "",
+                from_node,
+                local_node,
+                "remote_received",
+                via_transport,
+            ),
+        )
+        msg_id = int(cur.lastrowid)
+
+        if target_type == "task":
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO deliveries (msg_id, recipient_id, status)
+                VALUES (?, ?, 'pending')
+                """,
+                (msg_id, target_value),
+            )
+            if target_row is None:
+                wake_action = {
+                    "attempted": False,
+                    "mode": "queued_unregistered_target",
+                }
+            else:
+                target_dict = _task_row_to_dict(target_row)
+                eff_status = target_dict["status"]
+                src = target_dict["source"]
+                runtime_check = (
+                    inspect_target_runtime_state(target_value, src)
+                    if src in ("app", "cli")
+                    else {"state": "unknown", "shouldWake": True, "reasons": []}
+                )
+                if eff_status == "running" or runtime_check["state"] == "running":
+                    wake_action = {
+                        "attempted": False,
+                        "mode": "hook_live_running",
+                        "runtimeCheck": runtime_check,
+                    }
+                elif runtime_check["state"] == "waiting_bg" or (
+                    eff_status == "waiting_bg" and runtime_check["state"] != "truly_idle"
+                ):
+                    wake_action = {
+                        "attempted": False,
+                        "mode": "hook_waiting_background",
+                        "runtimeCheck": runtime_check,
+                    }
+                elif src == "cli" and auto_wake:
+                    last_wake_at = float(target_row["last_wake_at"] or 0.0)
+                    if now - last_wake_at < WAKE_COOLDOWN_SECONDS:
+                        wake_action = {"attempted": False, "mode": "cli_wake_cooldown"}
+                    else:
+                        should_wake_cli = True
+                        wake_cwd = target_row["cwd"] or ""
+                        conn.execute(
+                            "UPDATE tasks SET last_wake_at = ? WHERE conversation_id = ?",
+                            (now, target_value),
+                        )
+                elif src == "app" and auto_wake:
+                    last_wake_at = float(target_row["last_wake_at"] or 0.0)
+                    if now - last_wake_at < WAKE_COOLDOWN_SECONDS:
+                        wake_action = {"attempted": False, "mode": "app_wake_cooldown"}
+                    else:
+                        should_wake_app = True
+                        conn.execute(
+                            "UPDATE tasks SET last_wake_at = ? WHERE conversation_id = ?",
+                            (now, target_value),
+                        )
+                else:
+                    wake_action = {"attempted": False, "mode": f"queued_{src}_idle"}
+        else:
+            wake_action = {"attempted": False, "mode": f"queued_{target_type}"}
+
+        conn.execute("COMMIT")
+
+    from_label = f"{from_node}:{from_alias or from_conv_id[:8]}"
+    if should_wake_cli:
+        res = _wake_cli_task(target_value, from_label=from_label, subject=subject, cwd=wake_cwd)
+        wake_action = {
+            "attempted": True,
+            "mode": "cli_woken_actively" if res.get("woken") else "cli_wake_failed",
+            **res,
+        }
+    elif should_wake_app:
+        wake_action = _enqueue_app_wake(
+            target_value,
+            message_id=msg_id,
+            from_label=from_label,
+            subject=subject,
+            wait_seconds=0.0,
+        )
+        if not wake_action.get("woken"):
+            _notify_macos_if_needed(from_label, subject, target_value)
+
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE messages SET wake_result = ? WHERE id = ?",
+            (json.dumps(wake_action, ensure_ascii=False), msg_id),
+        )
+
+    return {
+        "ok": True,
+        "duplicate": False,
+        "messageId": msg_id,
+        "msgUuid": msg_uuid,
+        "target": target_value,
+        "transport": via_transport,
+        "wake": wake_action,
+    }
+
+
+def flush_pending_relay_pushes(limit: int = 30) -> int:
+    """Retry any local outbound cross-node messages that previously failed to push."""
+    cfg = relay_client.load_relay_config()
+    if not cfg.get("enabled"):
+        return 0
+    now = time.time()
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM messages
+            WHERE relay_status = 'pending_push'
+              AND expires_at > ?
+            ORDER BY id ASC
+            LIMIT ?
+            """,
+            (now, limit),
+        ).fetchall()
+
+    pushed = 0
+    for r in rows:
+        meta: Any = {}
+        try:
+            meta = json.loads(r["metadata"] or "{}")
+        except Exception:
+            meta = {}
+        payload = {
+            "msgUuid": r["msg_uuid"],
+            "fromNode": r["from_node"] or cfg["nodeId"],
+            "fromConversationId": r["from_conversation_id"],
+            "fromAlias": r["from_alias"] or "",
+            "targetNode": r["target_node"],
+            "targetType": r["target_type"],
+            "targetValue": r["target_value"],
+            "priority": r["priority"],
+            "subject": r["subject"] or "",
+            "body": r["body"],
+            "metadata": meta,
+            "autoWake": bool(r["wake_requested"]),
+            "createdAt": float(r["created_at"] or now),
+            "createdAtIso": r["created_at_iso"],
+            "ttlSeconds": max(60, int(float(r["expires_at"] or now + 3600) - now)),
+        }
+        res = relay_client.deliver_remote_message(payload, cfg)
+        if res.get("ok"):
+            transport = str(res.get("transport") or "cloudflare")
+            with _connect() as conn:
+                conn.execute(
+                    "UPDATE messages SET relay_status = 'pushed', relay_transport = ?, wake_result = ? WHERE id = ?",
+                    (transport, json.dumps(res, ensure_ascii=False), r["id"]),
+                )
+            pushed += 1
+    return pushed
+
 

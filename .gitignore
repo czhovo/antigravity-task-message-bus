@@ -4,5 +4,11 @@ __pycache__/
 *.sqlite3-wal
 *.sqlite3-shm
 *.log
+*.pid
+*.tar.gz
 .DS_Store
 Thumbs.db
+node_modules/
+.wrangler/
+relay.json
+peer_lan_cache.json

@@ -29,6 +29,7 @@ def main() -> int:
     p_list = sub.add_parser("list", help="List known tasks")
     p_list.add_argument("--running", action="store_true", help="Only running tasks")
     p_list.add_argument("--source", choices=["app", "cli", "ide", "unknown"])
+    p_list.add_argument("--node", help="Filter by nodeId (e.g. win, mac)")
     p_list.add_argument("--limit", type=int, default=30)
 
     p_reg = sub.add_parser("register", help="Register alias or channel subscriptions")
@@ -39,7 +40,8 @@ def main() -> int:
 
     p_send = sub.add_parser("send", help="Send message to a task, channel, or broadcast")
     p_send.add_argument("--from", dest="from_id", required=True, help="Sender conversation ID")
-    p_send.add_argument("--to", default="", help="Target conversation ID, alias, or channel")
+    p_send.add_argument("--to", default="", help="Target conversation ID, alias, <node>:<target>, or channel")
+    p_send.add_argument("--node", dest="target_node", help="Explicit target nodeId (e.g. mac, win)")
     p_send.add_argument(
         "--type",
         dest="target_type",
@@ -71,7 +73,10 @@ def main() -> int:
     if args.cmd == "list":
         _print_json(
             bus_core.list_tasks(
-                only_running=args.running, source=args.source, limit=args.limit
+                only_running=args.running,
+                source=args.source,
+                node=args.node,
+                limit=args.limit,
             )
         )
     elif args.cmd == "register":
@@ -93,6 +98,7 @@ def main() -> int:
                 subject=args.subject,
                 priority=args.priority,
                 auto_wake=not args.no_wake,
+                target_node=args.target_node,
             )
         )
     elif args.cmd == "check":

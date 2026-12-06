@@ -1,0 +1,14 @@
+{
+  "enabled": true,
+  "nodeId": "win",
+  "relayUrl": "https://task-bus-relay.<your-subdomain>.workers.dev",
+  "token": "REPLACE_WITH_64_HEX_RANDOM_SECRET",
+  "lanPort": 18765,
+  "lanTimeoutSeconds": 1.2,
+  "cloudTimeoutSeconds": 6.0,
+  "lanSyncIntervalSeconds": 60.0,
+  "wanSyncIntervalSeconds": 15.0,
+  "peerLanUrls": {
+    "mac": []
+  }
+}
