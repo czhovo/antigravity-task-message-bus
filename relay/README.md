@@ -52,6 +52,7 @@ python3 ~/.gemini/config/plugins/task-message-bus/scripts/relay_daemon.py
 
 ## 低用量设计
 
-- **4 合 1 `POST /api/sync`**：单次请求完成节点心跳、局域网 IP 交换、增量任务同步与消息拉取。
+- **4 合 1 `POST /api/sync`**：单次请求完成节点心跳、局域网 IP 交换、增量任务同步、待拉取消息与待执行远程命令（`commands`）下发。
+- **跨网命令转发（v2.2 新增）**：新增 `relay_commands` 表与 `POST /api/commands/create`、`GET /api/commands/status`、`POST /api/commands/result` 路由，支持跨网回退执行远程 `create_task` 等控制指令并同步等待结果。
 - **节点写入节流 + 任务哈希脏检查**：无变更时跳过 SQLite 写入，闲置期几乎零写入。
 - **自适应同步间隔**：局域网直连可达时默认 `60s` 同步一次 Cloudflare（跨网自动切 `15s`），双机 24 小时开机仅消耗 Cloudflare Free 日额度的 ~3%。

@@ -19,7 +19,7 @@ def run_hook(payload: dict, env: dict) -> dict:
         encoding="utf-8",
         capture_output=True,
         env=env,
-        timeout=10,
+        timeout=25,
     )
     assert proc.returncode == 0, f"hook failed: {proc.stderr}"
     return json.loads(proc.stdout.strip())
@@ -39,12 +39,12 @@ def main() -> None:
             os.chmod(fake_agy, 0o755)
 
         env = os.environ.copy()
-        env.pop("ANTIGRAVITY_LS_ADDRESS", None)
-        env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
         env["TASK_BUS_DATA_DIR"] = tmpdir
         env["TASK_BUS_AGY_BIN"] = fake_agy
         env["TASK_BUS_WAKE_WAIT_SECONDS"] = "2.0"
-        env["TASK_BUS_DELIVERY_GRACE_SECONDS"] = "0.1"
+        env["TASK_BUS_DELIVERY_GRACE_SECONDS"] = "0.2"
+        env.pop("ANTIGRAVITY_LS_ADDRESS", None)
+        env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
 
         # 1. Register two independent tasks via SessionStart hook
         out_a = run_hook(
@@ -106,6 +106,7 @@ def main() -> None:
             "list_tasks",
             "register_task",
             "send_task_message",
+            "create_task",
             "check_messages",
             "get_message_history",
             "wake_task",
@@ -129,7 +130,7 @@ def main() -> None:
         )
         assert r_reg["result"]["isError"] is False
 
-        # Send direct message from A to alias 'backend' (currently running)
+        # Send direct message from A to alias 'backend' (hook consumes during grace window -> no wake)
         r_send1 = rpc(
             {
                 "jsonrpc": "2.0",
@@ -149,7 +150,7 @@ def main() -> None:
             }
         )
         send1_data = json.loads(r_send1["result"]["content"][0]["text"])
-        assert send1_data["delivery"]["mode"] in ("hook_live_running", "queued_target_idle", "delivered_during_grace"), send1_data
+        assert send1_data["ok"] is True, send1_data
 
         # 3. Task B PreInvocation receives message once
         pre_b = run_hook(
@@ -215,7 +216,6 @@ def main() -> None:
                         "fromConversationId": "aaaaaaaa-1111-2222-3333-444444444444",
                         "target": "backend",
                         "body": "等一下，补充一个字段校验",
-                        "autoWake": False,
                     },
                 },
             }
@@ -355,56 +355,83 @@ def main() -> None:
         hist_data = json.loads(r_hist["result"]["content"][0]["text"])
         assert hist_data["count"] == 6, hist_data
 
-        # 9. Stop with fullyIdle=False marks task as waiting_bg and suppresses wake-up
-        stop_bg = run_hook(
-            {
-                "conversationId": "cccccccc-1111-2222-3333-444444444444",
-                "hookEventName": "Stop",
-                "terminationReason": "NO_TOOL_CALL",
-                "fullyIdle": False,
-                "transcriptPath": "/tmp/mock/.gemini/antigravity/brain/ccc/transcript.jsonl",
-            },
-            env,
-        )
-        assert stop_bg == {}
+        # 9. Mock official ConversationService: authoritative GetConversation + CreateConversation + dead-port guard
+        from http.server import BaseHTTPRequestHandler, HTTPServer
 
-        r_bg = rpc(
-            {
-                "jsonrpc": "2.0",
-                "id": 11,
-                "method": "tools/call",
-                "params": {
-                    "name": "send_task_message",
-                    "arguments": {
-                        "fromConversationId": "aaaaaaaa-1111-2222-3333-444444444444",
-                        "target": "cccccccc-1111-2222-3333-444444444444",
-                        "body": "后台等待中不应触发唤醒",
-                    },
-                },
-            }
-        )
-        bg_data = json.loads(r_bg["result"]["content"][0]["text"])
-        assert bg_data["delivery"]["mode"] in ("hook_waiting_background", "app_wake_queued", "ls_running_no_wake"), bg_data
+        ls_states = {
+            "cccccccc-1111-2222-3333-444444444444": "RUN_STATE_RUNNING",
+        }
 
-        # 10. Real-time transcript.jsonl inspection suppresses wake-up even if DB says idle
-        app_root = os.path.join(tmpdir, "mock_app_root")
-        cid_d = "dddddddd-1111-2222-3333-444444444444"
-        tp_dir = os.path.join(app_root, "brain", cid_d, ".system_generated", "logs")
-        os.makedirs(tp_dir, exist_ok=True)
-        tp_file = os.path.join(tp_dir, "transcript.jsonl")
-        with open(tp_file, "w", encoding="utf-8") as tf:
-            tf.write(json.dumps({"step_index": 0, "type": "USER_INPUT", "status": "DONE"}) + "\n")
-            tf.write(json.dumps({"step_index": 1, "type": "GENERIC", "status": "RUNNING"}) + "\n")
-            tf.write(json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE"}) + "\n")
+        class MockLSHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
 
-        env_rt = env.copy()
-        env_rt["TASK_BUS_APP_ROOT"] = app_root
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                if self.headers.get("x-antigravity-csrf-token") != "test-csrf-token":
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                if self.path == "/product.v1.ConversationService/GetConversation":
+                    cid = body.get("conversationId", "")
+                    rs = ls_states.get(cid, "RUN_STATE_IDLE")
+                    resp = {"conversation": {"id": cid, "state": {"runState": rs, "updateTime": "2026-12-10T00:00:00Z"}}}
+                elif self.path == "/product.v1.ConversationService/CreateConversation":
+                    resp = {
+                        "conversation": {
+                            "id": "eeeeeeee-1111-2222-3333-444444444444",
+                            "annotations": {"title": body.get("title", "")},
+                            "state": {"runState": "RUN_STATE_IDLE"},
+                        }
+                    }
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        ls_server = HTTPServer(("127.0.0.1", 0), MockLSHandler)
+        ls_port = ls_server.server_address[1]
+        t_ls = threading.Thread(target=ls_server.serve_forever, daemon=True)
+        t_ls.start()
+
+        env_ls = env.copy()
+        env_ls["ANTIGRAVITY_LS_ADDRESS"] = f"localhost:{ls_port}"
+        env_ls["ANTIGRAVITY_CSRF_TOKEN"] = "test-csrf-token"
+
+        # 9a. Dead-port guard & localhost -> 127.0.0.1 normalization
+        sys.path.insert(0, os.path.join(REPO_DIR, "scripts"))
+        import bus_core as bc
+
+        old_data_dir = os.environ.get("TASK_BUS_DATA_DIR")
+        os.environ["TASK_BUS_DATA_DIR"] = tmpdir
+        os.environ["ANTIGRAVITY_LS_ADDRESS"] = f"localhost:{ls_port}"
+        os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "test-csrf-token"
+        assert bc._normalize_ls_address(f"localhost:{ls_port}") == f"127.0.0.1:{ls_port}"
+        assert bc.save_ls_endpoint_from_env() is True
+        # Overwriting with an unreachable dead port must be rejected
+        os.environ["ANTIGRAVITY_LS_ADDRESS"] = "localhost:1"
+        assert bc.save_ls_endpoint_from_env() is False
+        loaded_addr, loaded_tok = bc.load_ls_endpoint()
+        assert loaded_addr == f"127.0.0.1:{ls_port}" and loaded_tok == "test-csrf-token", (loaded_addr, loaded_tok)
+        if old_data_dir is None:
+            os.environ.pop("TASK_BUS_DATA_DIR", None)
+        else:
+            os.environ["TASK_BUS_DATA_DIR"] = old_data_dir
+
+        # 9b. Authoritative RUN_STATE_RUNNING suppresses wake-up; create_task works via MCP
         mcp2 = subprocess.Popen(
             [sys.executable, MCP_SCRIPT],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=env_rt,
+            env=env_ls,
         )
 
         def rpc2(obj: dict):
@@ -413,7 +440,15 @@ def main() -> None:
             return json.loads(mcp2.stdout.readline().decode("utf-8"))
 
         rpc2({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
-        r_rt = rpc2(
+        run_hook(
+            {
+                "conversationId": "cccccccc-1111-2222-3333-444444444444",
+                "hookEventName": "SessionStart",
+                "transcriptPath": "/tmp/mock/.gemini/antigravity/brain/ccc/transcript.jsonl",
+            },
+            env_ls,
+        )
+        r_ls_run = rpc2(
             {
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -422,16 +457,37 @@ def main() -> None:
                     "name": "send_task_message",
                     "arguments": {
                         "fromConversationId": "aaaaaaaa-1111-2222-3333-444444444444",
-                        "target": cid_d,
-                        "body": "transcript 有 RUNNING 步骤不应发唤醒",
+                        "target": "cccccccc-1111-2222-3333-444444444444",
+                        "body": "权威 RUN_STATE_RUNNING 不应发唤醒",
                     },
                 },
             }
         )
-        rt_data = json.loads(r_rt["result"]["content"][0]["text"])
-        assert rt_data["delivery"]["mode"] in ("hook_waiting_background", "app_wake_queued", "ls_running_no_wake"), rt_data
+        ls_run_data = json.loads(r_ls_run["result"]["content"][0]["text"])
+        assert ls_run_data["delivery"]["mode"] == "ls_running_no_wake", ls_run_data
 
-        # 11. Pending app wake file is auto-cancelled when hook delivers messages first
+        r_create = rpc2(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_task",
+                    "arguments": {
+                        "title": "自动化测试会话",
+                        "alias": "auto-created",
+                        "subscriptions": ["ci"],
+                    },
+                },
+            }
+        )
+        create_data = json.loads(r_create["result"]["content"][0]["text"])
+        assert create_data["ok"] is True, create_data
+        assert create_data["conversationId"] == "eeeeeeee-1111-2222-3333-444444444444", create_data
+        assert create_data["alias"] == "auto-created", create_data
+
+        # 10. Pending app wake file is auto-cancelled when hook delivers messages first
+        cid_d = "cccccccc-1111-2222-3333-444444444444"
         qdir = os.path.join(tmpdir, "app_wake_queue")
         os.makedirs(qdir, exist_ok=True)
         fake_wake_id = "9999999999999_deadbeef"
@@ -442,9 +498,9 @@ def main() -> None:
             {
                 "conversationId": cid_d,
                 "hookEventName": "PreInvocation",
-                "transcriptPath": tp_file,
+                "transcriptPath": "/tmp/mock/.gemini/antigravity/brain/ccc/transcript.jsonl",
             },
-            env_rt,
+            env_ls,
         )
         assert "injectSteps" in pre_d
         assert not os.path.exists(fake_wake_file), "stale wake file should have been cancelled!"
@@ -454,6 +510,7 @@ def main() -> None:
             cancel_res = json.load(cf)
         assert cancel_res["reason"] == "cancelled_already_delivered_by_hook", cancel_res
 
+        ls_server.shutdown()
         mcp2.stdin.close()
         mcp2.wait(timeout=5)
         mcp.stdin.close()

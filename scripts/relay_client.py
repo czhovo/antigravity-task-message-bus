@@ -521,3 +521,222 @@ def probe_any_peer_lan(cfg: dict[str, Any], timeout: float = 0.8) -> bool:
                 _record_preferred_lan_url(peer, base_url)
                 return True
     return False
+
+
+def create_remote_task_via_lan(
+    target_node: str,
+    payload: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    timeout: float = 12.0,
+) -> dict[str, Any]:
+    """Create a conversation on a remote node over direct LAN HTTP.
+    Probes /local/health with short lanTimeoutSeconds first so WAN callers fail over quickly.
+    """
+    candidates = _get_candidate_lan_urls(target_node, cfg)
+    if not candidates:
+        return {"ok": False, "transport": "lan", "reason": "no_lan_candidates"}
+
+    probe_timeout = float(cfg.get("lanTimeoutSeconds") or DEFAULT_LAN_TIMEOUT)
+    req_timeout = max(5.0, float(timeout or 12.0))
+    errors: list[str] = []
+
+    for base_url in candidates:
+        ok_h, _, health_data, err_h = _http_json(
+            f"{base_url}/local/health",
+            method="GET",
+            timeout=probe_timeout,
+        )
+        if not (ok_h and isinstance(health_data, dict) and health_data.get("ok")):
+            errors.append(f"{base_url}/local/health -> {err_h or 'unhealthy'}")
+            continue
+
+        _record_preferred_lan_url(target_node, base_url)
+        ok, status, data, err = _http_json(
+            f"{base_url}/local/create-task",
+            method="POST",
+            token=cfg["token"],
+            payload=payload,
+            timeout=req_timeout,
+        )
+        if ok and isinstance(data, dict) and data.get("ok"):
+            return {
+                "ok": True,
+                "transport": "lan",
+                "url": base_url,
+                "response": data,
+            }
+        # Peer was reachable over LAN and explicitly returned an application/HTTP error:
+        # do not fallback to cloud to avoid duplicate conversation creation.
+        if status >= 400 and status != 404:
+            detail = ""
+            if isinstance(data, dict):
+                detail = str(data.get("error") or data)
+            elif isinstance(data, str) and data:
+                detail = data[:300]
+            return {
+                "ok": False,
+                "transport": "lan",
+                "remoteError": True,
+                "status": status,
+                "url": base_url,
+                "reason": detail or err or f"HTTP {status}",
+            }
+        errors.append(f"{base_url}/local/create-task -> {err or f'status={status}'}")
+
+    return {
+        "ok": False,
+        "transport": "lan",
+        "reason": "; ".join(errors[:3]),
+    }
+
+
+def submit_command_cloud(
+    target_node: str,
+    action: str,
+    payload: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    cmd_uuid: str = "",
+    ttl_seconds: int = 300,
+) -> dict[str, Any]:
+    relay_url = cfg.get("relayUrl") or ""
+    if not relay_url:
+        return {"ok": False, "transport": "cloudflare", "reason": "relayUrl_not_configured"}
+    req_body: dict[str, Any] = {
+        "fromNode": cfg["nodeId"],
+        "targetNode": target_node,
+        "action": action,
+        "payload": payload,
+        "ttlSeconds": int(ttl_seconds),
+    }
+    if cmd_uuid:
+        req_body["cmdUuid"] = cmd_uuid
+    ok, status, data, err = _http_json(
+        f"{relay_url}/api/commands/create",
+        method="POST",
+        token=cfg["token"],
+        payload=req_body,
+        timeout=cfg["cloudTimeoutSeconds"],
+    )
+    if ok and isinstance(data, dict) and data.get("ok"):
+        return {"ok": True, "transport": "cloudflare", "response": data}
+    return {"ok": False, "transport": "cloudflare", "status": status, "reason": err or "cloud_command_create_failed"}
+
+
+def get_command_status_cloud(cmd_uuid: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    relay_url = cfg.get("relayUrl") or ""
+    if not relay_url:
+        return {"ok": False, "reason": "relayUrl_not_configured"}
+    q = urllib.parse.urlencode({"cmdUuid": cmd_uuid})
+    ok, status, data, err = _http_json(
+        f"{relay_url}/api/commands/status?{q}",
+        method="GET",
+        token=cfg["token"],
+        timeout=cfg["cloudTimeoutSeconds"],
+    )
+    if ok and isinstance(data, dict) and data.get("ok"):
+        return data
+    return {"ok": False, "status": status, "reason": err or "cloud_command_status_failed"}
+
+
+def report_command_result_cloud(
+    cmd_uuid: str,
+    *,
+    ok: bool,
+    result: Any = None,
+    error: str = "",
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    cfg = cfg or load_relay_config()
+    relay_url = cfg.get("relayUrl") or ""
+    if not relay_url:
+        return {"ok": False, "reason": "relayUrl_not_configured"}
+    req_body = {
+        "nodeId": cfg["nodeId"],
+        "cmdUuid": cmd_uuid,
+        "ok": bool(ok),
+        "result": result,
+        "error": error,
+    }
+    http_ok, status, data, err = _http_json(
+        f"{relay_url}/api/commands/result",
+        method="POST",
+        token=cfg["token"],
+        payload=req_body,
+        timeout=cfg["cloudTimeoutSeconds"],
+    )
+    if http_ok and isinstance(data, dict):
+        return data
+    return {"ok": False, "status": status, "reason": err or "cloud_command_result_failed"}
+
+
+def create_remote_task_via_cloud(
+    target_node: str,
+    payload: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    wait_timeout: float = 20.0,
+    poll_interval: float = 1.5,
+) -> dict[str, Any]:
+    sub = submit_command_cloud(target_node, "create_task", payload, cfg)
+    if not sub.get("ok"):
+        return sub
+    cmd_uuid = str((sub.get("response") or {}).get("cmdUuid") or "").strip()
+    if not cmd_uuid:
+        return {"ok": False, "transport": "cloudflare", "reason": "missing_cmd_uuid"}
+
+    deadline = time.time() + max(0.0, float(wait_timeout or 0.0))
+    while True:
+        st = get_command_status_cloud(cmd_uuid, cfg)
+        if st.get("ok"):
+            status_val = str(st.get("status") or "")
+            if status_val == "done":
+                return {
+                    "ok": True,
+                    "transport": "cloudflare",
+                    "cmdUuid": cmd_uuid,
+                    "response": st.get("result") if isinstance(st.get("result"), dict) else {"result": st.get("result")},
+                }
+            if status_val == "error":
+                return {
+                    "ok": False,
+                    "transport": "cloudflare",
+                    "cmdUuid": cmd_uuid,
+                    "reason": str(st.get("error") or "remote_create_task_failed"),
+                    "response": st.get("result"),
+                }
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        time.sleep(min(max(0.3, float(poll_interval)), remaining))
+
+    return {
+        "ok": True,
+        "pending": True,
+        "transport": "cloudflare",
+        "cmdUuid": cmd_uuid,
+        "reason": "waiting_peer_sync",
+    }
+
+
+def create_remote_task(
+    target_node: str,
+    payload: dict[str, Any],
+    cfg: dict[str, Any] | None = None,
+    *,
+    wait_timeout: float = 20.0,
+) -> dict[str, Any]:
+    """Create a conversation on a remote node: try LAN direct first, fallback to Cloudflare Workers."""
+    cfg = cfg or load_relay_config()
+    if not cfg.get("enabled"):
+        return {"ok": False, "transport": "disabled", "reason": "relay_not_enabled"}
+
+    lan_res = create_remote_task_via_lan(target_node, payload, cfg)
+    if lan_res.get("ok") or lan_res.get("remoteError"):
+        return lan_res
+
+    cloud_res = create_remote_task_via_cloud(target_node, payload, cfg, wait_timeout=wait_timeout)
+    if lan_res.get("reason"):
+        cloud_res["lanFallbackReason"] = str(lan_res["reason"])
+    return cloud_res

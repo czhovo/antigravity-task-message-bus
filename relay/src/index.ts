@@ -137,6 +137,23 @@ export class TaskBusRelay extends DurableObject<Env> {
 
         CREATE INDEX IF NOT EXISTS idx_relay_deliveries_node_status
           ON relay_deliveries(target_node, status);
+
+        CREATE TABLE IF NOT EXISTS relay_commands (
+          cmd_uuid TEXT PRIMARY KEY,
+          from_node TEXT NOT NULL,
+          target_node TEXT NOT NULL,
+          action TEXT NOT NULL,
+          payload TEXT NOT NULL DEFAULT '{}',
+          status TEXT NOT NULL DEFAULT 'pending',
+          result TEXT NOT NULL DEFAULT '',
+          error TEXT NOT NULL DEFAULT '',
+          created_at REAL NOT NULL,
+          completed_at REAL NOT NULL DEFAULT 0,
+          expires_at REAL NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_relay_commands_target_status
+          ON relay_commands(target_node, status);
       `);
     });
   }
@@ -317,6 +334,49 @@ export class TaskBusRelay extends DurableObject<Env> {
     return count;
   }
 
+  private getPendingCommandsForNode(nodeId: string, limit = 20): Record<string, unknown>[] {
+    const nowSec = Date.now() / 1000;
+    const lim = Math.max(1, Math.min(limit, 50));
+    const rows = this.ctx.storage.sql
+      .exec<{
+        cmd_uuid: string;
+        from_node: string;
+        target_node: string;
+        action: string;
+        payload: string;
+        created_at: number;
+      }>(
+        `SELECT cmd_uuid, from_node, target_node, action, payload, created_at
+         FROM relay_commands
+         WHERE target_node = ?
+           AND status = 'pending'
+           AND expires_at > ?
+         ORDER BY created_at ASC
+         LIMIT ?`,
+        nodeId,
+        nowSec,
+        lim
+      )
+      .toArray();
+
+    return rows.map((r) => {
+      let parsedPayload: unknown = {};
+      try {
+        parsedPayload = JSON.parse(r.payload || "{}");
+      } catch {
+        parsedPayload = {};
+      }
+      return {
+        cmdUuid: r.cmd_uuid,
+        fromNode: r.from_node,
+        targetNode: r.target_node,
+        action: r.action,
+        payload: parsedPayload,
+        createdAt: r.created_at,
+      };
+    });
+  }
+
   private cleanupExpired(): void {
     const nowSec = Date.now() / 1000;
     this.ctx.storage.sql.exec(
@@ -324,6 +384,7 @@ export class TaskBusRelay extends DurableObject<Env> {
       nowSec
     );
     this.ctx.storage.sql.exec("DELETE FROM relay_messages WHERE expires_at <= ?", nowSec);
+    this.ctx.storage.sql.exec("DELETE FROM relay_commands WHERE expires_at <= ?", nowSec);
     const staleCutoff = Date.now() - STALE_TASK_SECONDS * 1000;
     this.ctx.storage.sql.exec("DELETE FROM remote_tasks WHERE synced_at < ?", staleCutoff);
   }
@@ -509,9 +570,10 @@ export class TaskBusRelay extends DurableObject<Env> {
         });
       }
 
-      // 4. Pull pending cloud messages for this node
+      // 4. Pull pending cloud messages & commands for this node
       const pullLimit = Number(body.pullLimit || 50);
       const messages = this.getPendingMessagesForNode(nodeId, pullLimit);
+      const commands = this.getPendingCommandsForNode(nodeId, 20);
 
       return Response.json({
         ok: true,
@@ -520,6 +582,7 @@ export class TaskBusRelay extends DurableObject<Env> {
         nodes,
         peerTasks,
         messages,
+        commands,
       });
     }
 
@@ -911,8 +974,163 @@ export class TaskBusRelay extends DurableObject<Env> {
       return Response.json({ ok: true, msgUuid: msg.msg_uuid, createdAt: msg.created_at_iso, deliveries });
     }
 
+    if (path === "/api/commands/create" && request.method === "POST") {
+      const body = (await request.json()) as {
+        cmdUuid?: string;
+        fromNode?: string;
+        targetNode?: string;
+        action?: string;
+        payload?: Record<string, unknown>;
+        ttlSeconds?: number;
+      };
+      const fromNode = (body.fromNode || "").trim();
+      const targetNode = (body.targetNode || "").trim();
+      const action = (body.action || "").trim();
+      if (!fromNode || !targetNode || !action) {
+        return Response.json(
+          { ok: false, error: "fromNode, targetNode, and action are required" },
+          { status: 400 }
+        );
+      }
+
+      this.touchNode(fromNode);
+      const nowSec = Date.now() / 1000;
+      const cmdUuid = (body.cmdUuid || crypto.randomUUID()).trim();
+      const ttl = Math.max(30, Math.min(Number(body.ttlSeconds || 300), 3600));
+      const expiresAt = nowSec + ttl;
+
+      const existing = this.ctx.storage.sql
+        .exec<{ status: string }>("SELECT status FROM relay_commands WHERE cmd_uuid = ?", cmdUuid)
+        .toArray()[0];
+
+      if (!existing) {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO relay_commands (
+            cmd_uuid, from_node, target_node, action, payload, status, created_at, expires_at
+          ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+          cmdUuid,
+          fromNode,
+          targetNode,
+          action,
+          JSON.stringify(body.payload || {}),
+          nowSec,
+          expiresAt
+        );
+      }
+
+      return Response.json({
+        ok: true,
+        cmdUuid,
+        targetNode,
+        action,
+        status: existing ? existing.status : "pending",
+      });
+    }
+
+    if (path === "/api/commands/status" && request.method === "GET") {
+      const cmdUuid = (url.searchParams.get("cmdUuid") || "").trim();
+      if (!cmdUuid) {
+        return Response.json({ ok: false, error: "cmdUuid is required" }, { status: 400 });
+      }
+      const row = this.ctx.storage.sql
+        .exec<{
+          cmd_uuid: string;
+          from_node: string;
+          target_node: string;
+          action: string;
+          status: string;
+          result: string;
+          error: string;
+          created_at: number;
+          completed_at: number;
+        }>("SELECT * FROM relay_commands WHERE cmd_uuid = ?", cmdUuid)
+        .toArray()[0];
+      if (!row) {
+        return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+      }
+      let parsedResult: unknown = null;
+      if (row.result) {
+        try {
+          parsedResult = JSON.parse(row.result);
+        } catch {
+          parsedResult = row.result;
+        }
+      }
+      return Response.json({
+        ok: true,
+        cmdUuid: row.cmd_uuid,
+        fromNode: row.from_node,
+        targetNode: row.target_node,
+        action: row.action,
+        status: row.status,
+        result: parsedResult,
+        error: row.error,
+        createdAt: row.created_at,
+        completedAt: row.completed_at,
+      });
+    }
+
+    if (path === "/api/commands/result" && request.method === "POST") {
+      const body = (await request.json()) as {
+        nodeId?: string;
+        cmdUuid?: string;
+        ok?: boolean;
+        result?: unknown;
+        error?: string;
+      };
+      const nodeId = (body.nodeId || "").trim();
+      const cmdUuid = (body.cmdUuid || "").trim();
+      if (!nodeId || !cmdUuid) {
+        return Response.json({ ok: false, error: "nodeId and cmdUuid are required" }, { status: 400 });
+      }
+      const status = body.ok === false ? "error" : "done";
+      const resultJson = body.result !== undefined ? JSON.stringify(body.result) : "";
+      const errMsg = String(body.error || "").slice(0, 500);
+      const nowSec = Date.now() / 1000;
+      this.ctx.storage.sql.exec(
+        `UPDATE relay_commands
+         SET status = ?, result = ?, error = ?, completed_at = ?
+         WHERE cmd_uuid = ? AND target_node = ?`,
+        status,
+        resultJson,
+        errMsg,
+        nowSec,
+        cmdUuid,
+        nodeId
+      );
+      return Response.json({ ok: true, cmdUuid, status });
+    }
+
+    if (path === "/api/bundle") {
+      if (request.method === "PUT") {
+        const buf = await request.arrayBuffer();
+        if (buf.byteLength === 0 || buf.byteLength > 2 * 1024 * 1024) {
+          return Response.json({ ok: false, error: "Invalid bundle size" }, { status: 400 });
+        }
+        await this.ctx.storage.put("mac_bundle_tar_gz", buf);
+        return Response.json({ ok: true, bytes: buf.byteLength });
+      }
+      if (request.method === "GET") {
+        const buf = await this.ctx.storage.get<ArrayBuffer>("mac_bundle_tar_gz");
+        if (!buf) {
+          return Response.json({ ok: false, error: "No bundle uploaded" }, { status: 404 });
+        }
+        return new Response(buf, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/gzip",
+            "Content-Disposition": 'attachment; filename="mac-task-bus-bundle.tar.gz"',
+          },
+        });
+      }
+      if (request.method === "DELETE") {
+        await this.ctx.storage.delete("mac_bundle_tar_gz");
+        return Response.json({ ok: true, deleted: true });
+      }
+    }
+
     return Response.json(
-      { ok: false, error: "Not found", path, method: request.method, ver: "2.1" },
+      { ok: false, error: "Not found", path, method: request.method, ver: "2.2" },
       { status: 404 }
     );
   }
@@ -979,7 +1197,7 @@ export default {
       return Response.json({
         ok: true,
         service: "task-bus-relay",
-        ver: "2.1",
+        ver: "2.2",
         time: new Date().toISOString(),
       });
     }

@@ -130,7 +130,7 @@ class LanRelayHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "Not found"})
 
     def do_POST(self) -> None:
-        if self.path != "/local/receive":
+        if self.path not in ("/local/receive", "/local/create-task"):
             self._send_json(404, {"ok": False, "error": "Not found"})
             return
 
@@ -147,6 +147,29 @@ class LanRelayHandler(BaseHTTPRequestHandler):
                 return
         except Exception as exc:
             self._send_json(400, {"ok": False, "error": f"Invalid JSON: {exc}"})
+            return
+
+        if self.path == "/local/create-task":
+            try:
+                res = bus_core.create_local_conversation(
+                    title=str(payload.get("title") or ""),
+                    prompt=str(payload.get("prompt") or ""),
+                    model=str(payload.get("model") or ""),
+                    project_id=str(payload.get("projectId") or ""),
+                    environment_id=str(payload.get("environmentId") or ""),
+                    tags=payload.get("tags") if isinstance(payload.get("tags"), list) else None,
+                    alias=payload.get("alias"),
+                    subscriptions=payload.get("subscriptions") if isinstance(payload.get("subscriptions"), list) else None,
+                )
+                res["transport"] = "lan"
+                log(
+                    f"LAN create-task ok={res.get('ok')} cid={str(res.get('conversationId') or '')[:8]} "
+                    f"alias={res.get('alias') or ''} err={res.get('error') or ''}"
+                )
+                self._send_json(200 if res.get("ok") else 500, res)
+            except Exception as exc:
+                bus_core.log_error("relay_daemon.lan_create_task", exc)
+                self._send_json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
             return
 
         try:
@@ -199,6 +222,7 @@ def sync_once(
         "nodesCount": 0,
         "peerTasksSynced": 0,
         "cloudMessagesPulled": 0,
+        "cloudCommandsExecuted": 0,
         "pendingPushesFlushed": 0,
         "lanPeerReachable": False,
     }
@@ -239,6 +263,60 @@ def sync_once(
         if acks:
             relay_client.ack_messages_cloud(acks, cfg)
         summary["cloudMessagesPulled"] = len(acks)
+
+        commands = res.get("commands") or []
+        cmd_done = 0
+        for cmd in commands:
+            cmd_uuid = str(cmd.get("cmdUuid") or "").strip()
+            action = str(cmd.get("action") or "").strip()
+            cmd_payload = cmd.get("payload") if isinstance(cmd.get("payload"), dict) else {}
+            if not cmd_uuid:
+                continue
+            try:
+                if action == "create_task":
+                    exec_res = bus_core.create_local_conversation(
+                        title=str(cmd_payload.get("title") or ""),
+                        prompt=str(cmd_payload.get("prompt") or ""),
+                        model=str(cmd_payload.get("model") or ""),
+                        project_id=str(cmd_payload.get("projectId") or ""),
+                        environment_id=str(cmd_payload.get("environmentId") or ""),
+                        tags=cmd_payload.get("tags") if isinstance(cmd_payload.get("tags"), list) else None,
+                        alias=cmd_payload.get("alias"),
+                        subscriptions=cmd_payload.get("subscriptions")
+                        if isinstance(cmd_payload.get("subscriptions"), list)
+                        else None,
+                    )
+                    exec_res["transport"] = "cloudflare"
+                    relay_client.report_command_result_cloud(
+                        cmd_uuid,
+                        ok=bool(exec_res.get("ok")),
+                        result=exec_res,
+                        error=str(exec_res.get("error") or ""),
+                        cfg=cfg,
+                    )
+                    log(
+                        f"CLOUD command action={action} cmdUuid={cmd_uuid[:8]} from={cmd.get('fromNode')} "
+                        f"ok={exec_res.get('ok')} cid={str(exec_res.get('conversationId') or '')[:8]}"
+                    )
+                    if exec_res.get("ok"):
+                        st.last_tasks_digest = ""
+                    cmd_done += 1
+                else:
+                    relay_client.report_command_result_cloud(
+                        cmd_uuid,
+                        ok=False,
+                        error=f"unsupported_action:{action}",
+                        cfg=cfg,
+                    )
+            except Exception as exc:
+                bus_core.log_error("relay_daemon.exec_cloud_command", exc)
+                relay_client.report_command_result_cloud(
+                    cmd_uuid,
+                    ok=False,
+                    error=f"{type(exc).__name__}: {exc}",
+                    cfg=cfg,
+                )
+        summary["cloudCommandsExecuted"] = cmd_done
 
     summary["pendingPushesFlushed"] = bus_core.flush_pending_relay_pushes(limit=30)
     st.lan_peer_reachable = relay_client.probe_any_peer_lan(cfg)

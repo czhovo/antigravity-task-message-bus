@@ -31,6 +31,7 @@ description: Use when sending proactive messages between independent Antigravity
   - `targetType: "channel"`：向订阅了 `target` 频道的所有节点独立任务组播。
   - `targetType: "broadcast"`：向全部节点其他活跃任务广播。
   - `priority`: `"normal"` 或 `"urgent"`（置顶优先投递）。
+- `create_task`：基于 Antigravity 原生 `product.v1.ConversationService/CreateConversation` 接口在本机或远端节点（`targetNode: "mac" | "win"`）创建新的独立 Antigravity App 会话（可选 `title`、`prompt`、`model`、`projectId`、`environmentId`、`tags`、`alias`、`subscriptions`），自动写入目标总线并即时缓存至发件端本地（跨机 LAN 短探活直连优先，不在局域网自动回退 Cloudflare Workers 命令中继）。
 - `check_messages`：手动立即拉取当前任务的未读消息（日常无需调用，钩子会自动注入）。
 - `get_message_history`：查看近期收发记录、跨机传输通道（`lan` / `cloudflare`）、投递状态及唤醒结果。
 
@@ -40,6 +41,7 @@ description: Use when sending proactive messages between independent Antigravity
 python3 ~/.gemini/config/plugins/task-message-bus/scripts/bus_cli.py list --node mac
 python3 ~/.gemini/config/plugins/task-message-bus/scripts/bus_cli.py register --id <cid> --alias win-coord --subscribe deploy
 python3 ~/.gemini/config/plugins/task-message-bus/scripts/bus_cli.py send --from <cid_a> --to mac:mac-coord --subject "联调" --body "接口已就绪"
+python3 ~/.gemini/config/plugins/task-message-bus/scripts/bus_cli.py create --node mac --title "远程构建" --prompt "请拉取最新代码并跑单测" --alias mac-builder
 python3 ~/.gemini/config/plugins/task-message-bus/scripts/bus_cli.py history --limit 10
 python3 ~/.gemini/config/plugins/task-message-bus/scripts/relay_daemon.py --once
 ```

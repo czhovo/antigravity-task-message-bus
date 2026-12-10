@@ -6,10 +6,12 @@ import json
 import os
 import platform
 import shutil
+import socket
 import sqlite3
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -60,13 +62,39 @@ def get_ls_endpoint_path() -> str:
     return os.path.join(data_dir, "ls_endpoint.json")
 
 
+def _normalize_ls_address(addr: str) -> str:
+    s = str(addr or "").strip()
+    if s.lower().startswith("localhost:"):
+        return "127.0.0.1:" + s[len("localhost:"):]
+    return s
+
+
+def _is_ls_address_reachable(addr: str, timeout: float = 0.25) -> bool:
+    norm = _normalize_ls_address(addr)
+    if ":" not in norm:
+        return False
+    host, port_str = norm.rsplit(":", 1)
+    host = host.strip("[]")
+    try:
+        port = int(port_str)
+        if port <= 0 or port > 65535:
+            return False
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
 def save_ls_endpoint_from_env() -> bool:
     """Persist ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN when available in env
     so background processes (mcp_server, relay_daemon) can query official ConversationService.
+    Probes reachability first to prevent stale hook processes from overwriting with a dead port.
     """
-    addr = str(os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    addr = _normalize_ls_address(os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "")
     token = str(os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
     if not addr or not token:
+        return False
+    if not _is_ls_address_reachable(addr):
         return False
     ep_path = get_ls_endpoint_path()
     try:
@@ -98,18 +126,23 @@ def save_ls_endpoint_from_env() -> bool:
 
 
 def load_ls_endpoint() -> tuple[str, str]:
-    addr = str(os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    addr = _normalize_ls_address(os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "")
     token = str(os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
-    if addr and token:
+    if addr and token and _is_ls_address_reachable(addr):
         return addr, token
     ep_path = get_ls_endpoint_path()
     if os.path.isfile(ep_path):
         try:
             with open(ep_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            return str(data.get("address") or "").strip(), str(data.get("csrfToken") or "").strip()
+            cached_addr = _normalize_ls_address(data.get("address") or "")
+            cached_token = str(data.get("csrfToken") or "").strip()
+            if cached_addr and cached_token:
+                return cached_addr, cached_token
         except Exception:
             pass
+    if addr and token:
+        return addr, token
     return "", ""
 
 
@@ -2288,6 +2321,338 @@ def sweep_undelivered_wakes(*, limit: int = 20) -> list[dict[str, Any]]:
         triggered.append({"messageId": msg_id, "recipientId": recipient_id, "wake": wake_res})
 
     return triggered
+
+
+def create_local_conversation(
+    *,
+    title: str = "",
+    prompt: str = "",
+    model: str = "",
+    project_id: str = "",
+    environment_id: str = "",
+    tags: list[str] | None = None,
+    alias: str | None = None,
+    subscriptions: list[str] | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Create a new local Antigravity App conversation via official
+    product.v1.ConversationService/CreateConversation and register it on the local bus.
+    """
+    clean_title = str(title or "").strip()
+    clean_prompt = str(prompt or "").strip()
+    clean_model = str(model or "").strip()
+    clean_project = str(project_id or "").strip()
+    clean_env = str(environment_id or "").strip()
+    clean_tags = _normalize_list(tags)
+    clean_alias = str(alias or "").strip() or None
+    clean_subs = _normalize_list(subscriptions)
+
+    if clean_env and not clean_project:
+        return {
+            "ok": False,
+            "error": "projectId is required when environmentId is set",
+            "nodeId": get_local_node_id(),
+            "transport": "local",
+        }
+
+    addr, token = load_ls_endpoint()
+    if not addr or not token:
+        return {
+            "ok": False,
+            "error": "missing_ls_endpoint (ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN unavailable)",
+            "nodeId": get_local_node_id(),
+            "transport": "local",
+        }
+
+    req_body: dict[str, Any] = {}
+    if clean_title:
+        req_body["title"] = clean_title
+    if clean_model:
+        req_body["model"] = clean_model
+    if clean_project:
+        req_body["projectId"] = clean_project
+    if clean_env:
+        req_body["environmentId"] = clean_env
+    if clean_tags:
+        req_body["tags"] = clean_tags
+    if clean_prompt:
+        req_body["prompt"] = [{"text": clean_prompt}]
+
+    url = f"http://{addr}/product.v1.ConversationService/CreateConversation"
+    body_bytes = json.dumps(req_body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body_bytes,
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": token,
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=max(2.0, float(timeout or 10.0))) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        return {
+            "ok": False,
+            "error": f"CreateConversation HTTP {exc.code}: {err_body or exc.reason}",
+            "nodeId": get_local_node_id(),
+            "transport": "local",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"CreateConversation failed: {type(exc).__name__}: {exc}",
+            "nodeId": get_local_node_id(),
+            "transport": "local",
+        }
+
+    conversation = data.get("conversation") if isinstance(data, dict) else None
+    if not isinstance(conversation, dict):
+        conversation = data if isinstance(data, dict) else {}
+    cid = str(conversation.get("id") or "").strip()
+    if not cid:
+        return {
+            "ok": False,
+            "error": "CreateConversation returned no conversation.id",
+            "rawResponse": data,
+            "nodeId": get_local_node_id(),
+            "transport": "local",
+        }
+
+    local_node = get_local_node_id()
+    now = time.time()
+    now_iso = utc_now_iso()
+    initial_status = "running" if clean_prompt else "idle"
+    summary_input = (clean_prompt or clean_title)[:240]
+
+    # Insert or update local tasks table with source='app' and optional alias/subscriptions
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if clean_alias:
+            conn.execute(
+                "UPDATE tasks SET alias = NULL WHERE alias = ? AND conversation_id != ?",
+                (clean_alias, cid),
+            )
+        existing = conn.execute(
+            "SELECT * FROM tasks WHERE conversation_id = ?", (cid,)
+        ).fetchone()
+        if existing is None:
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    conversation_id, node_id, alias, source, status, cwd, workspace_paths,
+                    model_name, last_user_input, subscriptions, last_event,
+                    registered_at, last_seen_at, last_wake_at, updated_at
+                ) VALUES (?, ?, ?, 'app', ?, '', '[]', ?, ?, ?, 'create_task', ?, ?, 0, ?)
+                """,
+                (
+                    cid,
+                    local_node,
+                    clean_alias,
+                    initial_status,
+                    clean_model,
+                    summary_input,
+                    json.dumps(clean_subs, ensure_ascii=False),
+                    now,
+                    now,
+                    now_iso,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE tasks
+                SET node_id = ?, alias = COALESCE(?, alias), source = 'app', status = ?,
+                    model_name = CASE WHEN ? != '' THEN ? ELSE model_name END,
+                    last_user_input = CASE WHEN ? != '' THEN ? ELSE last_user_input END,
+                    subscriptions = ?, last_event = 'create_task', last_seen_at = ?, updated_at = ?
+                WHERE conversation_id = ?
+                """,
+                (
+                    local_node,
+                    clean_alias,
+                    initial_status,
+                    clean_model,
+                    clean_model,
+                    summary_input,
+                    summary_input,
+                    json.dumps(clean_subs, ensure_ascii=False),
+                    now,
+                    now_iso,
+                    cid,
+                ),
+            )
+        row = conn.execute("SELECT * FROM tasks WHERE conversation_id = ?", (cid,)).fetchone()
+        conn.execute("COMMIT")
+
+    task_dict = _task_row_to_dict(row) if row is not None else {
+        "conversationId": cid,
+        "nodeId": local_node,
+        "alias": clean_alias or "",
+        "source": "app",
+        "status": initial_status,
+        "cwd": "",
+        "modelName": clean_model,
+        "lastUserInput": summary_input,
+        "subscriptions": clean_subs,
+        "updatedAt": now_iso,
+    }
+    remote_task_entry = {
+        "nodeId": local_node,
+        "conversationId": cid,
+        "alias": task_dict.get("alias") or "",
+        "source": "app",
+        "status": task_dict.get("status") or initial_status,
+        "cwd": task_dict.get("cwd") or "",
+        "modelName": task_dict.get("modelName") or clean_model,
+        "lastUserInput": task_dict.get("lastUserInput") or summary_input,
+        "subscriptions": task_dict.get("subscriptions") or clean_subs,
+        "lastSeenAt": now,
+        "updatedAt": now_iso,
+    }
+
+    return {
+        "ok": True,
+        "nodeId": local_node,
+        "conversationId": cid,
+        "alias": remote_task_entry["alias"],
+        "subscriptions": remote_task_entry["subscriptions"],
+        "task": remote_task_entry,
+        "conversation": conversation,
+        "transport": "local",
+    }
+
+
+def create_task(
+    *,
+    target_node: str | None = None,
+    title: str = "",
+    prompt: str = "",
+    model: str = "",
+    project_id: str = "",
+    environment_id: str = "",
+    tags: list[str] | None = None,
+    alias: str | None = None,
+    subscriptions: list[str] | None = None,
+    wait_timeout: float = 20.0,
+) -> dict[str, Any]:
+    """Create a new Antigravity App conversation locally or on a remote node (LAN-first + Cloudflare fallback)."""
+    local_node = get_local_node_id()
+    tn = str(target_node or "").strip()
+
+    if not tn or tn == local_node:
+        return create_local_conversation(
+            title=title,
+            prompt=prompt,
+            model=model,
+            project_id=project_id,
+            environment_id=environment_id,
+            tags=tags,
+            alias=alias,
+            subscriptions=subscriptions,
+        )
+
+    payload: dict[str, Any] = {}
+    if title:
+        payload["title"] = str(title)
+    if prompt:
+        payload["prompt"] = str(prompt)
+    if model:
+        payload["model"] = str(model)
+    if project_id:
+        payload["projectId"] = str(project_id)
+    if environment_id:
+        payload["environmentId"] = str(environment_id)
+    if tags:
+        payload["tags"] = _normalize_list(tags)
+    if alias:
+        payload["alias"] = str(alias).strip()
+    if subscriptions:
+        payload["subscriptions"] = _normalize_list(subscriptions)
+
+    remote_res = relay_client.create_remote_task(
+        tn,
+        payload,
+        wait_timeout=max(2.0, min(float(wait_timeout or 20.0), 60.0)),
+    )
+    if not remote_res.get("ok"):
+        return {
+            "ok": False,
+            "targetNode": tn,
+            "transport": remote_res.get("transport", ""),
+            "error": remote_res.get("reason") or "remote_create_task_failed",
+            "relayResult": remote_res,
+        }
+
+    if remote_res.get("pending"):
+        return {
+            "ok": True,
+            "pending": True,
+            "targetNode": tn,
+            "transport": remote_res.get("transport", "cloudflare"),
+            "cmdUuid": remote_res.get("cmdUuid", ""),
+            "note": "命令已提交至云端中继，等待目标节点下一次同步执行。",
+            "lanFallbackReason": remote_res.get("lanFallbackReason", ""),
+        }
+
+    resp_data = remote_res.get("response") if isinstance(remote_res.get("response"), dict) else {}
+    if resp_data.get("ok") is False:
+        return {
+            "ok": False,
+            "targetNode": tn,
+            "transport": remote_res.get("transport", ""),
+            "error": resp_data.get("error") or "remote_create_task_failed",
+            "relayResult": remote_res,
+        }
+
+    # Immediately cache the newly created remote task in local SQLite so send_task_message works right away
+    task_entry = resp_data.get("task") if isinstance(resp_data.get("task"), dict) else None
+    cid = str(resp_data.get("conversationId") or (task_entry or {}).get("conversationId") or "").strip()
+    if task_entry is None and cid:
+        task_entry = {
+            "nodeId": tn,
+            "conversationId": cid,
+            "alias": str(resp_data.get("alias") or payload.get("alias") or "").strip(),
+            "source": "app",
+            "status": "running" if prompt else "idle",
+            "cwd": "",
+            "modelName": str(model or "").strip(),
+            "lastUserInput": str(prompt or title or "")[:240],
+            "subscriptions": _normalize_list(resp_data.get("subscriptions") or subscriptions),
+            "lastSeenAt": time.time(),
+            "updatedAt": utc_now_iso(),
+        }
+    if task_entry:
+        task_entry.setdefault("nodeId", tn)
+        try:
+            upsert_remote_tasks([task_entry])
+        except Exception as exc:
+            log_error("create_task.upsert_remote_tasks", exc)
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "nodeId": str(resp_data.get("nodeId") or tn),
+        "conversationId": cid,
+        "alias": str(resp_data.get("alias") or (task_entry or {}).get("alias") or ""),
+        "subscriptions": resp_data.get("subscriptions") or (task_entry or {}).get("subscriptions") or [],
+        "transport": remote_res.get("transport", ""),
+        "conversation": resp_data.get("conversation"),
+    }
+    if remote_res.get("cmdUuid"):
+        out["cmdUuid"] = remote_res["cmdUuid"]
+    if remote_res.get("lanFallbackReason"):
+        out["lanFallbackReason"] = remote_res["lanFallbackReason"]
+    return out
+
 
 
 

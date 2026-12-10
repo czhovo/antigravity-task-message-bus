@@ -68,6 +68,18 @@ def main() -> int:
     p_wake.add_argument("--force", action="store_true")
     p_wake.add_argument("--wait", type=float, default=6.0)
 
+    p_create = sub.add_parser("create", help="Create a new local or remote Antigravity App conversation")
+    p_create.add_argument("--node", dest="target_node", help="Target nodeId (e.g. mac, win); omit for local")
+    p_create.add_argument("--title", default="", help="Optional conversation title")
+    p_create.add_argument("--prompt", default="", help="Optional initial prompt")
+    p_create.add_argument("--model", default="", help="Optional model alias or ID (e.g. flash, pro)")
+    p_create.add_argument("--project-id", dest="project_id", default="", help="Optional projectId")
+    p_create.add_argument("--environment-id", dest="environment_id", default="", help="Optional environmentId")
+    p_create.add_argument("--tags", nargs="*", help="Optional conversation tags")
+    p_create.add_argument("--alias", help="Optional bus alias to register automatically")
+    p_create.add_argument("--subscribe", nargs="*", help="Optional bus channels to subscribe automatically")
+    p_create.add_argument("--wait-timeout", dest="wait_timeout", type=float, default=20.0, help="Cloud fallback wait timeout")
+
     args = parser.parse_args()
 
     if args.cmd == "list":
@@ -117,6 +129,21 @@ def main() -> int:
                 subject=args.subject,
                 force=args.force,
                 wait_seconds=args.wait,
+            )
+        )
+    elif args.cmd == "create":
+        _print_json(
+            bus_core.create_task(
+                target_node=args.target_node,
+                title=args.title,
+                prompt=args.prompt,
+                model=args.model,
+                project_id=args.project_id,
+                environment_id=args.environment_id,
+                tags=args.tags,
+                alias=args.alias,
+                subscriptions=args.subscribe,
+                wait_timeout=args.wait_timeout,
             )
         )
     return 0

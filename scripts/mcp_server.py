@@ -99,11 +99,11 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "target": {
                     "type": "string",
-                    "description": "目标任务的 conversationId / 别名（点对点跨机时推荐直接写 <node>:<id或别名> 如 mac:ios-build，且不再重复填 targetNode）；或频道名（targetType='channel' 时）；broadcast 时可留空或填 '*'。",
+                    "description": "目标任务的 conversationId / 别名（点对点时推荐直接写 <node>:<id或别名>，如 mac:mac-coord / win:win-coord，且不再重复填 targetNode）；或频道名（targetType='channel' 时）；broadcast 时留空或填 '*'。",
                 },
                 "targetNode": {
                     "type": "string",
-                    "description": "可选：仅当 target 不带 <node>: 前缀时用于显式指定目标机器节点名（例如 mac、win）；避免与 target 中的 <node>: 前缀重复填写。",
+                    "description": "可选：仅当 target 不带 <node>: 前缀时用于显式指定目标机器节点名（例如 mac、win）；严禁与 target 中的 <node>: 前缀重复填写。",
                 },
                 "body": {
                     "type": "string",
@@ -206,6 +206,61 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["target"],
         },
     },
+    {
+        "name": "create_task",
+        "description": (
+            "基于 Antigravity 原生 ConversationService/CreateConversation 接口在本机或远程节点（如 mac / win）"
+            "创建一个新的独立 Antigravity App 会话（可选附带初始 prompt、标题、模型、标签、总线别名 alias 与频道订阅），"
+            "跨机时优先局域网直连，不在同一局域网自动回退 Cloudflare Workers 中继。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "targetNode": {
+                    "type": "string",
+                    "description": "可选：目标节点名（例如 mac、win）；省略或等于本机节点时在本机创建。",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "可选：新会话的可见标题。",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "可选：创建后立即发送的初始用户提示词；省略时创建为空闲空会话。",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "可选：模型档位别名（flash_lite / flash / pro）或模型 ID，官方默认 flash。",
+                },
+                "projectId": {
+                    "type": "string",
+                    "description": "可选：所属项目 ID（设置 environmentId 时必填）。",
+                },
+                "environmentId": {
+                    "type": "string",
+                    "description": "可选：项目内的执行环境 ID。",
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选：原生会话标签列表。",
+                },
+                "alias": {
+                    "type": "string",
+                    "description": "可选：创建成功后自动在目标节点总线注册的唯一易记别名。",
+                },
+                "subscriptions": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选：创建成功后自动订阅的频道列表。",
+                },
+                "waitTimeoutSeconds": {
+                    "type": "number",
+                    "description": "可选：经 Cloudflare Workers 跨网回退时等待对端返回结果的超时秒数（默认 20）。",
+                },
+            },
+        },
+    },
 ]
 
 
@@ -273,6 +328,20 @@ def _execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             from_conversation_id=str(args.get("fromConversationId") or "manual").strip(),
             subject=str(args.get("subject") or ""),
             force=bool(args.get("force", False)),
+        )
+
+    if name == "create_task":
+        return bus_core.create_task(
+            target_node=args.get("targetNode"),
+            title=str(args.get("title") or ""),
+            prompt=str(args.get("prompt") or ""),
+            model=str(args.get("model") or ""),
+            project_id=str(args.get("projectId") or ""),
+            environment_id=str(args.get("environmentId") or ""),
+            tags=args.get("tags") if isinstance(args.get("tags"), list) else None,
+            alias=args.get("alias"),
+            subscriptions=args.get("subscriptions") if isinstance(args.get("subscriptions"), list) else None,
+            wait_timeout=float(args.get("waitTimeoutSeconds", 20.0) or 20.0),
         )
 
     raise ValueError(f"Unknown tool: {name}")

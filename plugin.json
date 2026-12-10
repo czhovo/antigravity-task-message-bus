@@ -1,8 +1,8 @@
 {
   "name": "task-message-bus",
   "displayName": "Task Message Bus",
-  "version": "2.1.0",
-  "description": "Hook-driven message bus for proactive local & cross-machine (LAN-first + Cloudflare Workers fallback) messaging between independent Antigravity sessions, with automatic registration, node task sync, point-to-point/channel/broadcast delivery, and active App/CLI session wake-up.",
+  "version": "2.2.0",
+  "description": "Hook-driven message bus for proactive local & cross-machine (LAN-first + Cloudflare Workers fallback) messaging, remote conversation creation (create_task), automatic registration, node task sync, point-to-point/channel/broadcast delivery, and active App/CLI session wake-up.",
   "suggestedPrompts": [
     "列出当前已知的独立任务并把当前任务注册为别名 coordinator",
     "向别名为 worker 的独立任务主动投递一条协作消息",
