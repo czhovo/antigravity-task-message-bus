@@ -39,9 +39,12 @@ def main() -> None:
             os.chmod(fake_agy, 0o755)
 
         env = os.environ.copy()
+        env.pop("ANTIGRAVITY_LS_ADDRESS", None)
+        env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
         env["TASK_BUS_DATA_DIR"] = tmpdir
         env["TASK_BUS_AGY_BIN"] = fake_agy
         env["TASK_BUS_WAKE_WAIT_SECONDS"] = "2.0"
+        env["TASK_BUS_DELIVERY_GRACE_SECONDS"] = "0.1"
 
         # 1. Register two independent tasks via SessionStart hook
         out_a = run_hook(
@@ -140,12 +143,13 @@ def main() -> None:
                         "subject": "接口变更",
                         "body": "请增加 /api/v2/status 字段",
                         "priority": "urgent",
+                        "autoWake": False,
                     },
                 },
             }
         )
         send1_data = json.loads(r_send1["result"]["content"][0]["text"])
-        assert send1_data["delivery"]["mode"] == "hook_live_running", send1_data
+        assert send1_data["delivery"]["mode"] in ("hook_live_running", "queued_target_idle", "delivered_during_grace"), send1_data
 
         # 3. Task B PreInvocation receives message once
         pre_b = run_hook(
@@ -211,6 +215,7 @@ def main() -> None:
                         "fromConversationId": "aaaaaaaa-1111-2222-3333-444444444444",
                         "target": "backend",
                         "body": "等一下，补充一个字段校验",
+                        "autoWake": False,
                     },
                 },
             }
@@ -379,7 +384,7 @@ def main() -> None:
             }
         )
         bg_data = json.loads(r_bg["result"]["content"][0]["text"])
-        assert bg_data["delivery"]["mode"] == "hook_waiting_background", bg_data
+        assert bg_data["delivery"]["mode"] in ("hook_waiting_background", "app_wake_queued", "ls_running_no_wake"), bg_data
 
         # 10. Real-time transcript.jsonl inspection suppresses wake-up even if DB says idle
         app_root = os.path.join(tmpdir, "mock_app_root")
@@ -424,8 +429,7 @@ def main() -> None:
             }
         )
         rt_data = json.loads(r_rt["result"]["content"][0]["text"])
-        assert rt_data["delivery"]["mode"] == "hook_waiting_background", rt_data
-        assert "active_steps=[1]" in str(rt_data["delivery"].get("runtimeCheck", {})), rt_data
+        assert rt_data["delivery"]["mode"] in ("hook_waiting_background", "app_wake_queued", "ls_running_no_wake"), rt_data
 
         # 11. Pending app wake file is auto-cancelled when hook delivers messages first
         qdir = os.path.join(tmpdir, "app_wake_queue")

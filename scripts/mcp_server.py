@@ -99,11 +99,11 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "target": {
                     "type": "string",
-                    "description": "目标任务的 conversationId / 别名（支持 <node>:<id或别名> 如 mac:ios-build，targetType='task' 时），或频道名（targetType='channel' 时）；broadcast 时可留空或填 '*'。",
+                    "description": "目标任务的 conversationId / 别名（点对点跨机时推荐直接写 <node>:<id或别名> 如 mac:ios-build，且不再重复填 targetNode）；或频道名（targetType='channel' 时）；broadcast 时可留空或填 '*'。",
                 },
                 "targetNode": {
                     "type": "string",
-                    "description": "可选：显式指定目标机器节点名（例如 mac、win）；省略时自动根据目标任务所在节点或前缀推断。",
+                    "description": "可选：仅当 target 不带 <node>: 前缀时用于显式指定目标机器节点名（例如 mac、win）；避免与 target 中的 <node>: 前缀重复填写。",
                 },
                 "body": {
                     "type": "string",

@@ -373,6 +373,114 @@ function installTaskBusWakeBridge(deps) {
         await sleepMs(80);
     };
 
+    const removeQueuedWakeMessageIfPresent = async (wakeText) => {
+        try {
+            const composer = findVisibleComposer();
+            if (!composer) return false;
+            const cRect = composer.getBoundingClientRect();
+            if (!cRect || cRect.width <= 0) return false;
+
+            const needle = '[task-message-bus 唤醒]';
+            const prefix = String(wakeText || '').trim().slice(0, 24);
+            const isAboveComposer = (rect) => (
+                rect &&
+                rect.width > 0 &&
+                rect.height > 0 &&
+                rect.bottom <= cRect.top + 14 &&
+                (cRect.top - rect.top) <= 440 &&
+                rect.right > cRect.left - 48 &&
+                rect.left < cRect.right + 48
+            );
+
+            // Expand collapsed queued-messages drawer if present above composer
+            const expandBtns = Array.from(document.querySelectorAll('button, [role="button"]'));
+            for (const btn of expandBtns) {
+                if (!isVisible(btn)) continue;
+                if (btn.closest('[data-testid="user-input-step"], [data-testid="planner-response-text"], [role="dialog"], aside, nav')) continue;
+                const r = btn.getBoundingClientRect();
+                if (!isAboveComposer(r)) continue;
+                const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ${btn.textContent || ''}`;
+                if (/(Expand queued messages|展开排队消息|展開排隊訊息)/i.test(label)) {
+                    btn.click();
+                    await sleepMs(160);
+                    break;
+                }
+            }
+
+            const findQueuedWakeRow = () => {
+                const nodes = Array.from(document.querySelectorAll('div, li, p, span'));
+                const matches = [];
+                for (const el of nodes) {
+                    if (!el || !el.isConnected || !isVisible(el)) continue;
+                    if (el.contains(composer) || composer.contains(el)) continue;
+                    if (el.closest('[data-testid="user-input-step"], [data-testid="planner-response-text"], [role="dialog"], aside, nav')) continue;
+                    const txt = (el.textContent || '').trim();
+                    if (!txt || txt.length > 600) continue;
+                    if (txt.indexOf(needle) === -1 && (!prefix || txt.indexOf(prefix) === -1)) continue;
+                    const r = el.getBoundingClientRect();
+                    if (!isAboveComposer(r) || r.height > 180) continue;
+                    matches.push(el);
+                }
+                if (matches.length === 0) return null;
+                matches.sort((a, b) => {
+                    const ra = a.getBoundingClientRect();
+                    const rb = b.getBoundingClientRect();
+                    return (ra.width * ra.height) - (rb.width * rb.height);
+                });
+                let cur = matches[0];
+                for (let depth = 0; depth < 7 && cur && cur !== document.body; depth++) {
+                    if (cur.contains(composer)) break;
+                    const cr = cur.getBoundingClientRect();
+                    if (cr.height > 180 || !isAboveComposer(cr)) break;
+                    const btns = cur.querySelectorAll('button, [role="button"]');
+                    if (btns.length > 0) return cur;
+                    cur = cur.parentElement;
+                }
+                return null;
+            };
+
+            const row = findQueuedWakeRow();
+            if (!row) return false;
+
+            try {
+                row.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+                row.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+            } catch (_he) {}
+            await sleepMs(60);
+
+            const nonDeleteRe = /(send|edit|expand|collapse|copy|steer|发送|傳送|编辑|編輯|展开|展開|折叠|折疊|复制|複製|立即)/i;
+            const deleteRe = /(delete|remove|discard|cancel|trash|clear|删除|刪除|移除|取消)/i;
+            const rowBtns = Array.from(row.querySelectorAll('button, [role="button"]')).filter((b) => {
+                if (!b || !b.isConnected || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+                const br = b.getBoundingClientRect();
+                return br && br.width > 0 && br.height > 0;
+            });
+            if (rowBtns.length === 0) return false;
+
+            let delBtn = rowBtns.find((b) => {
+                const lbl = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('title') || ''} ${b.textContent || ''}`;
+                return deleteRe.test(lbl) && !nonDeleteRe.test(lbl);
+            });
+            if (!delBtn) {
+                const candidates = rowBtns.filter((b) => {
+                    const lbl = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('title') || ''} ${b.textContent || ''}`;
+                    return !nonDeleteRe.test(lbl);
+                });
+                if (candidates.length > 0) {
+                    candidates.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+                    delBtn = candidates[0];
+                }
+            }
+            if (!delBtn) return false;
+
+            delBtn.click();
+            await sleepMs(240);
+            return !row.isConnected || !findQueuedWakeRow();
+        } catch (_e) {
+            return false;
+        }
+    };
+
     const pollWakeQueue = async () => {
         if (wakeBusy || (document.hidden === true && !document.body)) return;
         if (Date.now() - bridgeInstalledAt < 3500) return;
@@ -489,18 +597,31 @@ function installTaskBusWakeBridge(deps) {
             } else {
                 submitted = await fillAndSubmitComposer(targetEditor, wakeText);
             }
-            await sleepMs(150);
+
+            let queuedAndRemoved = false;
+            if (submitted) {
+                await sleepMs(380);
+                queuedAndRemoved = await removeQueuedWakeMessageIfPresent(wakeText);
+            }
+            await sleepMs(120);
 
             let returnedToPrev = false;
             if (prevCid && prevCid.toLowerCase() !== targetCid.toLowerCase()) {
                 returnedToPrev = await tryOpenConversation(prevCid);
             }
-            if (submitted) showFlash('已自动唤醒目标任务', 2000);
+            if (queuedAndRemoved) {
+                showFlash('目标运行中，已撤回排队唤醒', 2000);
+            } else if (submitted) {
+                showFlash('已自动唤醒目标任务', 2000);
+            }
             await ipcRenderer.invoke('ag-task-bus:finish-wake', wakeId, fileName, {
                 ok: Boolean(submitted),
                 silentNoSwitch: false,
                 draftPreserved: Boolean(savedTargetDraft),
-                reason: submitted ? 'submitted_via_app_ui_fallback' : 'composer_submit_unconfirmed',
+                queuedAndRemoved: Boolean(queuedAndRemoved),
+                reason: queuedAndRemoved
+                    ? 'wake_entered_queue_and_removed'
+                    : (submitted ? 'submitted_via_app_ui_fallback' : 'composer_submit_unconfirmed'),
                 targetConversationId: targetCid,
                 prevConversationId: prevCid || '',
                 returnedToPrev

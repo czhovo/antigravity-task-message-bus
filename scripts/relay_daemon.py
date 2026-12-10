@@ -313,6 +313,14 @@ def run_daemon() -> int:
                 else:
                     # Only flush any pending outbound retries without hitting cloud when idle
                     bus_core.flush_pending_relay_pushes(limit=30)
+
+                # Actively check for any local pending direct messages not yet consumed by hooks
+                swept = bus_core.sweep_undelivered_wakes(limit=20)
+                for item in swept:
+                    log(
+                        f"SWEEP_WAKE msgId={item.get('messageId')} target={str(item.get('recipientId', ''))[:8]} "
+                        f"mode={item.get('wake', {}).get('mode', '')} attempt={item.get('wake', {}).get('sweepAttempts', 1)}"
+                    )
             except Exception as exc:
                 bus_core.log_error("relay_daemon.sync_loop", exc)
                 log(f"sync loop error: {type(exc).__name__}: {exc}")

@@ -40,6 +40,7 @@ def _build_inject_response(text: str, *, force_continue: bool = False) -> dict:
 
 
 def handle_payload(payload: dict) -> dict:
+    bus_core.save_ls_endpoint_from_env()
     conv_id = str(payload.get("conversationId") or "").strip()
     if not conv_id:
         return {}
