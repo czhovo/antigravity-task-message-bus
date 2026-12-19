@@ -22,8 +22,10 @@ DEFAULT_LAN_PORT = 18765
 DEFAULT_LAN_TIMEOUT = 1.2
 DEFAULT_CLOUD_TIMEOUT = 6.0
 DEFAULT_POLL_INTERVAL = 5.0
-DEFAULT_LAN_SYNC_INTERVAL = 60.0
+DEFAULT_LAN_SYNC_INTERVAL = 120.0
 DEFAULT_WAN_SYNC_INTERVAL = 15.0
+DEFAULT_LAN_TASK_SYNC_INTERVAL = 15.0
+DEFAULT_CLOUD_TASK_UPLOAD_MIN_INTERVAL = 30.0
 
 
 def get_data_dir() -> str:
@@ -70,6 +72,10 @@ def load_relay_config() -> dict[str, Any]:
     poll_interval = float(cfg.get("pollIntervalSeconds") or DEFAULT_POLL_INTERVAL)
     lan_sync_interval = float(cfg.get("lanSyncIntervalSeconds") or DEFAULT_LAN_SYNC_INTERVAL)
     wan_sync_interval = float(cfg.get("wanSyncIntervalSeconds") or DEFAULT_WAN_SYNC_INTERVAL)
+    lan_task_sync_interval = float(cfg.get("lanTaskSyncIntervalSeconds") or DEFAULT_LAN_TASK_SYNC_INTERVAL)
+    cloud_task_upload_min = float(
+        cfg.get("cloudTaskUploadMinIntervalSeconds") or DEFAULT_CLOUD_TASK_UPLOAD_MIN_INTERVAL
+    )
     peer_lan_urls = cfg.get("peerLanUrls")
     if not isinstance(peer_lan_urls, dict):
         peer_lan_urls = {}
@@ -83,8 +89,10 @@ def load_relay_config() -> dict[str, Any]:
         "lanTimeoutSeconds": max(0.3, min(lan_timeout, 10.0)),
         "cloudTimeoutSeconds": max(1.0, min(cloud_timeout, 30.0)),
         "pollIntervalSeconds": max(1.0, min(poll_interval, 60.0)),
-        "lanSyncIntervalSeconds": max(10.0, min(lan_sync_interval, 300.0)),
+        "lanSyncIntervalSeconds": max(30.0, min(lan_sync_interval, 600.0)),
         "wanSyncIntervalSeconds": max(5.0, min(wan_sync_interval, 120.0)),
+        "lanTaskSyncIntervalSeconds": max(5.0, min(lan_task_sync_interval, 120.0)),
+        "cloudTaskUploadMinIntervalSeconds": max(10.0, min(cloud_task_upload_min, 300.0)),
         "peerLanUrls": peer_lan_urls,
         "configPath": path,
     }
@@ -464,6 +472,7 @@ def sync_all_cloud(
     *,
     tasks: list[dict[str, Any]] | None = None,
     last_tasks_version: int = 0,
+    skip_peer_tasks: bool = False,
     pull_limit: int = 50,
 ) -> dict[str, Any]:
     """Combined 4-in-1 sync endpoint: heartbeat + nodes + changed tasks + pull messages."""
@@ -481,6 +490,7 @@ def sync_all_cloud(
             "lanUrls": get_local_lan_urls(lan_port),
         },
         "lastTasksVersion": int(last_tasks_version or 0),
+        "skipPeerTasks": bool(skip_peer_tasks),
         "pullLimit": int(pull_limit or 50),
     }
     if tasks is not None:
@@ -499,6 +509,43 @@ def sync_all_cloud(
             update_peer_lan_cache_from_nodes(nodes, cfg["nodeId"])
         return data
     return {"ok": False, "status": status, "error": err}
+
+
+def fetch_peer_tasks_lan(cfg: dict[str, Any], timeout: float = 1.5) -> tuple[bool, list[dict[str, Any]]]:
+    """Pull task lists directly from reachable LAN peers (0 Cloudflare reads/writes).
+    Returns (any_peer_reachable, aggregated_peer_tasks).
+    """
+    cache = load_peer_lan_cache()
+    peers: set[str] = set(cache.keys())
+    static_map = cfg.get("peerLanUrls") or {}
+    if isinstance(static_map, dict):
+        peers.update(str(k) for k in static_map.keys())
+    self_node = str(cfg.get("nodeId") or "")
+    peers.discard(self_node)
+
+    any_reachable = False
+    collected: list[dict[str, Any]] = []
+    for peer in peers:
+        for base_url in _get_candidate_lan_urls(peer, cfg):
+            ok, _, data, _ = _http_json(
+                f"{base_url}/local/tasks",
+                method="GET",
+                token=cfg["token"],
+                timeout=timeout,
+            )
+            if ok and isinstance(data, dict) and data.get("ok"):
+                _record_preferred_lan_url(peer, base_url)
+                any_reachable = True
+                peer_node_id = str(data.get("nodeId") or peer).strip()
+                raw_tasks = data.get("tasks") or []
+                if isinstance(raw_tasks, list):
+                    for t in raw_tasks:
+                        if isinstance(t, dict):
+                            item = dict(t)
+                            item["nodeId"] = peer_node_id
+                            collected.append(item)
+                break
+    return any_reachable, collected
 
 
 def probe_any_peer_lan(cfg: dict[str, Any], timeout: float = 0.8) -> bool:

@@ -1,10 +1,12 @@
-"""Hybrid LAN + Cloudflare Relay Daemon for task-message-bus (low-cost v2.1).
+"""Hybrid LAN + Cloudflare Relay Daemon for task-message-bus (ultra-low-cost v2.3).
 
-Optimizations to stay well within Cloudflare Free tier (< 5% daily quota):
-1. Combined 4-in-1 POST /api/sync endpoint (1 request instead of 4).
-2. Local task list SHA-256 dirty check: only upload tasks when changed (near-zero SQLite writes).
-3. Adaptive cloud sync interval: 60s when peer LAN is reachable, 15s when WAN-only,
-   plus immediate sync whenever local tasks change or outbound retries are pending.
+Optimizations to keep Cloudflare Durable Objects rows_written < 500/day (< 0.5% Free quota):
+1. LAN-first peer task sync: when LAN peer is reachable, pull tasks via GET /local/tasks
+   directly (0 Cloudflare reads/writes) and skip uploading/reading remote_tasks on Cloudflare.
+2. Per-task stable signature diff: compute field-level SHA-256 per conversationId (order-independent)
+   and upload ONLY the specific tasks whose meaningful fields changed (never re-upload all 80).
+3. Strict debounce + adaptive cloud sync interval: 120s lightweight keepalive on LAN, 15s on WAN,
+   with >=30s minimum interval between cloud task diff uploads (no 5s dirty-loop thrashing).
 """
 
 from __future__ import annotations
@@ -63,27 +65,35 @@ def _extract_bearer(headers: Any) -> str:
     return str(headers.get("X-Relay-Token") or "").strip()
 
 
+def _task_signature(t: dict[str, Any]) -> str:
+    """Stable per-task field signature (excludes volatile timestamps and list ordering)."""
+    fields = (
+        str(t.get("conversationId") or ""),
+        str(t.get("alias") or ""),
+        str(t.get("source") or ""),
+        str(t.get("status") or ""),
+        str(t.get("cwd") or ""),
+        str(t.get("modelName") or ""),
+        sorted(str(s) for s in (t.get("subscriptions") or [])),
+        str(t.get("lastUserInput") or "")[:120],
+    )
+    raw = json.dumps(fields, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _compute_tasks_digest(tasks: list[dict[str, Any]]) -> str:
-    """Stable digest of meaningful task fields (excludes fast-changing timestamps)."""
-    normalized = [
-        (
-            t.get("conversationId", ""),
-            t.get("alias", ""),
-            t.get("source", ""),
-            t.get("status", ""),
-            t.get("cwd", ""),
-            t.get("modelName", ""),
-            tuple(t.get("subscriptions") or []),
-            (t.get("lastUserInput") or "")[:120],
-        )
+    """Order-independent digest of local tasks (sorted by conversationId)."""
+    pairs = sorted(
+        (str(t.get("conversationId") or ""), _task_signature(t))
         for t in tasks
-    ]
-    raw = json.dumps(normalized, ensure_ascii=False, sort_keys=False).encode("utf-8")
+        if t.get("conversationId")
+    )
+    raw = json.dumps(pairs, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
 class LanRelayHandler(BaseHTTPRequestHandler):
-    server_version = "TaskBusLanRelay/2.1"
+    server_version = "TaskBusLanRelay/2.3"
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -186,10 +196,43 @@ class LanRelayHandler(BaseHTTPRequestHandler):
 
 class SyncState:
     def __init__(self) -> None:
-        self.last_tasks_digest: str = ""
+        self.uploaded_task_sigs: dict[str, str] = {}
         self.last_tasks_version: int = 0
         self.last_cloud_sync_at: float = 0.0
+        self.last_cloud_task_upload_at: float = 0.0
+        self.last_lan_task_sync_at: float = 0.0
         self.lan_peer_reachable: bool = False
+
+
+def sync_lan_tasks_once(state: SyncState, cfg: dict[str, Any]) -> tuple[bool, int]:
+    """Pull peer tasks directly over LAN (zero Cloudflare requests/writes)."""
+    reachable, peer_tasks = relay_client.fetch_peer_tasks_lan(cfg)
+    state.lan_peer_reachable = reachable
+    state.last_lan_task_sync_at = time.time()
+    synced = 0
+    if reachable and peer_tasks:
+        synced = bus_core.upsert_remote_tasks(peer_tasks)
+    return reachable, synced
+
+
+def _diff_changed_tasks(
+    local_tasks: list[dict[str, Any]],
+    uploaded_sigs: dict[str, str],
+    *,
+    force_all: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Return only tasks whose meaningful fields changed since last cloud upload."""
+    changed: list[dict[str, Any]] = []
+    cur_sigs: dict[str, str] = {}
+    for t in local_tasks:
+        cid = str(t.get("conversationId") or "").strip()
+        if not cid:
+            continue
+        sig = _task_signature(t)
+        cur_sigs[cid] = sig
+        if force_all or uploaded_sigs.get(cid) != sig:
+            changed.append(t)
+    return changed, cur_sigs
 
 
 def sync_once(
@@ -203,14 +246,35 @@ def sync_once(
         return {"ok": False, "reason": "relay_not_enabled", "configPath": cfg["configPath"]}
 
     st = state or SyncState()
-    local_tasks = bus_core.export_local_tasks(limit=80)
-    digest = _compute_tasks_digest(local_tasks)
-    should_upload = force_upload_tasks or (digest != st.last_tasks_digest)
+    now = time.time()
+
+    # 1. Try direct LAN peer task sync first (0 Cloudflare writes)
+    lan_reachable, lan_peer_tasks_synced = sync_lan_tasks_once(st, cfg)
+
+    # 2. Decide whether to upload task diffs to Cloudflare:
+    #    - When LAN peer is reachable (and not forced): skip uploading tasks to Cloudflare completely (0 rows_written!)
+    #    - When WAN-only (or forced): upload ONLY changed tasks (per-task diff) with debounce
+    tasks_to_upload: list[dict[str, Any]] | None = None
+    cur_sigs: dict[str, str] = {}
+    upload_min_gap = float(cfg.get("cloudTaskUploadMinIntervalSeconds") or 30.0)
+    allow_task_upload = force_upload_tasks or (
+        (not lan_reachable) and (now - st.last_cloud_task_upload_at >= upload_min_gap)
+    )
+    if allow_task_upload:
+        local_tasks = bus_core.export_local_tasks(limit=80)
+        changed, cur_sigs = _diff_changed_tasks(
+            local_tasks,
+            st.uploaded_task_sigs,
+            force_all=force_upload_tasks and not st.uploaded_task_sigs,
+        )
+        if changed:
+            tasks_to_upload = changed
 
     res = relay_client.sync_all_cloud(
         cfg,
-        tasks=local_tasks if should_upload else None,
+        tasks=tasks_to_upload,
         last_tasks_version=st.last_tasks_version,
+        skip_peer_tasks=lan_reachable,
         pull_limit=50,
     )
 
@@ -218,19 +282,22 @@ def sync_once(
         "ok": bool(res.get("ok")),
         "nodeId": cfg["nodeId"],
         "lanUrls": relay_client.get_local_lan_urls(cfg["lanPort"]),
-        "tasksUploaded": len(local_tasks) if (should_upload and res.get("ok")) else 0,
+        "tasksUploaded": len(tasks_to_upload) if (tasks_to_upload and res.get("ok")) else 0,
+        "tasksWrittenCloud": int(res.get("writtenCount") or 0) if res.get("ok") else 0,
         "nodesCount": 0,
+        "lanPeerTasksSynced": lan_peer_tasks_synced,
         "peerTasksSynced": 0,
         "cloudMessagesPulled": 0,
         "cloudCommandsExecuted": 0,
         "pendingPushesFlushed": 0,
-        "lanPeerReachable": False,
+        "lanPeerReachable": lan_reachable,
     }
 
     if res.get("ok"):
         st.last_cloud_sync_at = time.time()
-        if should_upload:
-            st.last_tasks_digest = digest
+        if tasks_to_upload is not None:
+            st.uploaded_task_sigs.update(cur_sigs)
+            st.last_cloud_task_upload_at = st.last_cloud_sync_at
         if isinstance(res.get("tasksVersion"), int):
             st.last_tasks_version = int(res["tasksVersion"])
         nodes = res.get("nodes") or []
@@ -298,8 +365,6 @@ def sync_once(
                         f"CLOUD command action={action} cmdUuid={cmd_uuid[:8]} from={cmd.get('fromNode')} "
                         f"ok={exec_res.get('ok')} cid={str(exec_res.get('conversationId') or '')[:8]}"
                     )
-                    if exec_res.get("ok"):
-                        st.last_tasks_digest = ""
                     cmd_done += 1
                 else:
                     relay_client.report_command_result_cloud(
@@ -318,9 +383,13 @@ def sync_once(
                 )
         summary["cloudCommandsExecuted"] = cmd_done
 
+        # If peer LAN wasn't known before cloud sync, retry LAN immediately after peer cache refresh
+        if not lan_reachable and nodes:
+            lan_reachable2, lan_synced2 = sync_lan_tasks_once(st, cfg)
+            summary["lanPeerReachable"] = lan_reachable2
+            summary["lanPeerTasksSynced"] = lan_synced2
+
     summary["pendingPushesFlushed"] = bus_core.flush_pending_relay_pushes(limit=30)
-    st.lan_peer_reachable = relay_client.probe_any_peer_lan(cfg)
-    summary["lanPeerReachable"] = st.lan_peer_reachable
 
     if verbose:
         log(f"sync_once: {json.dumps(summary, ensure_ascii=False)}")
@@ -360,9 +429,10 @@ def run_daemon() -> int:
         t_http = threading.Thread(target=httpd.serve_forever, daemon=True)
         t_http.start()
         log(
-            f"Started task-message-bus relay daemon v2.1: nodeId={cfg['nodeId']} "
+            f"Started task-message-bus relay daemon v2.3: nodeId={cfg['nodeId']} "
             f"lanPort={lan_port} lanUrls={relay_client.get_local_lan_urls(lan_port)} "
-            f"lanSync={cfg['lanSyncIntervalSeconds']}s wanSync={cfg['wanSyncIntervalSeconds']}s"
+            f"lanSync={cfg['lanSyncIntervalSeconds']}s wanSync={cfg['wanSyncIntervalSeconds']}s "
+            f"lanTaskSync={cfg['lanTaskSyncIntervalSeconds']}s"
         )
     except Exception as exc:
         log(f"WARNING: Failed to bind LAN server on port {lan_port}: {exc} (continuing with Cloudflare relay only)")
@@ -375,21 +445,25 @@ def run_daemon() -> int:
             try:
                 cur_cfg = relay_client.load_relay_config()
                 now = time.time()
-                target_interval = (
+                cloud_interval = (
                     float(cur_cfg["lanSyncIntervalSeconds"])
                     if state.lan_peer_reachable
                     else float(cur_cfg["wanSyncIntervalSeconds"])
                 )
-                # Fast local-only dirty check: trigger early sync if local tasks changed
-                local_tasks = bus_core.export_local_tasks(limit=80)
-                cur_digest = _compute_tasks_digest(local_tasks)
-                tasks_dirty = cur_digest != state.last_tasks_digest
+                lan_task_interval = float(cur_cfg["lanTaskSyncIntervalSeconds"])
 
-                if first or tasks_dirty or (now - state.last_cloud_sync_at >= target_interval):
-                    sync_once(state=state, force_upload_tasks=first, verbose=first)
+                if first or (now - state.last_cloud_sync_at >= cloud_interval):
+                    # On initial start, never force full cloud task upload if LAN peer is already reachable
+                    sync_once(state=state, force_upload_tasks=False, verbose=first)
                     first = False
                 else:
-                    # Only flush any pending outbound retries without hitting cloud when idle
+                    # Periodic direct LAN task sync (zero Cloudflare traffic/writes)
+                    if now - state.last_lan_task_sync_at >= lan_task_interval:
+                        prev_lan = state.lan_peer_reachable
+                        now_lan, _ = sync_lan_tasks_once(state, cur_cfg)
+                        # If we just lost LAN reachability, trigger an earlier WAN sync next tick
+                        if prev_lan and not now_lan:
+                            state.last_cloud_sync_at = 0.0
                     bus_core.flush_pending_relay_pushes(limit=30)
 
                 # Actively check for any local pending direct messages not yet consumed by hooks
@@ -419,7 +493,7 @@ def main() -> int:
     parser.add_argument("--once", action="store_true", help="Run one sync cycle and exit")
     args = parser.parse_args()
     if args.once:
-        res = sync_once(force_upload_tasks=True, verbose=True)
+        res = sync_once(force_upload_tasks=False, verbose=True)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
     return run_daemon()

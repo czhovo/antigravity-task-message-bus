@@ -50,9 +50,9 @@ python3 ~/.gemini/config/plugins/task-message-bus/scripts/relay_daemon.py --once
 python3 ~/.gemini/config/plugins/task-message-bus/scripts/relay_daemon.py
 ```
 
-## 低用量设计
+## 低用量设计（v2.3）
 
 - **4 合 1 `POST /api/sync`**：单次请求完成节点心跳、局域网 IP 交换、增量任务同步、待拉取消息与待执行远程命令（`commands`）下发。
 - **跨网命令转发（v2.2 新增）**：新增 `relay_commands` 表与 `POST /api/commands/create`、`GET /api/commands/status`、`POST /api/commands/result` 路由，支持跨网回退执行远程 `create_task` 等控制指令并同步等待结果。
-- **节点写入节流 + 任务哈希脏检查**：无变更时跳过 SQLite 写入，闲置期几乎零写入。
-- **自适应同步间隔**：局域网直连可达时默认 `60s` 同步一次 Cloudflare（跨网自动切 `15s`），双机 24 小时开机仅消耗 Cloudflare Free 日额度的 ~3%。
+- **同局域网任务直拉（v2.3 新增，0 云端任务写入）**：检测到对端 `:18765` 可达时，直接通过 `GET /local/tasks` 每 `15s` 拉取对端任务表，并向 Cloudflare 传 `skipPeerTasks: true` 且不上传任务列表；Cloudflare 仅每 `120s` 做一次轻量保活。
+- **逐条 Diff 增量上传 + DO 侧 `WHERE` 跳写（v2.3 新增）**：跨网模式下按 `conversationId` 计算字段级签名，仅上传真正发生变更的 1~2 条任务（带 `30s` 上传防抖）；DO 侧 `ON CONFLICT DO UPDATE ... WHERE ...` 与节点 10 分钟写节流确保未变更字段零 SQLite 行写，双机 24 小时局域网开机每天仅约 **~300 行 `rows_written`**（占 Cloudflare Free 10 万行日限额的 **0.3%**）。

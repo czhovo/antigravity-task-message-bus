@@ -6,8 +6,10 @@
   "lanPort": 18765,
   "lanTimeoutSeconds": 1.2,
   "cloudTimeoutSeconds": 6.0,
-  "lanSyncIntervalSeconds": 60.0,
+  "lanSyncIntervalSeconds": 120.0,
   "wanSyncIntervalSeconds": 15.0,
+  "lanTaskSyncIntervalSeconds": 15.0,
+  "cloudTaskUploadMinIntervalSeconds": 30.0,
   "peerLanUrls": {
     "mac": []
   }

@@ -179,7 +179,7 @@ export class TaskBusRelay extends DurableObject<Env> {
     const finalHostname = hostname || existing?.hostname || "";
     const finalMeta = meta ? JSON.stringify(meta) : existing?.meta || "{}";
 
-    // Throttle redundant SQLite writes when metadata is unchanged and written within 5 minutes
+    // Throttle redundant SQLite writes when metadata is unchanged and written within 10 minutes
     if (
       !forceWrite &&
       existing &&
@@ -188,7 +188,7 @@ export class TaskBusRelay extends DurableObject<Env> {
       existing.meta === finalMeta
     ) {
       const lastWritten = this.lastNodeWriteMs.get(clean) ?? existing.last_seen_at;
-      if (nowMs - lastWritten < 300_000) {
+      if (nowMs - lastWritten < 600_000) {
         return;
       }
     }
@@ -449,6 +449,7 @@ export class TaskBusRelay extends DurableObject<Env> {
         meta?: Record<string, unknown>;
         tasks?: SyncTaskItem[];
         lastTasksVersion?: number;
+        skipPeerTasks?: boolean;
         pullLimit?: number;
       };
       const nodeId = (body.nodeId || "").trim();
@@ -459,13 +460,14 @@ export class TaskBusRelay extends DurableObject<Env> {
       this.touchNode(nodeId, body.platform || "", body.hostname || "", body.meta, false);
       const nowMs = Date.now();
 
-      // 1. Only write tasks when caller actually sends changed tasks
+      // 1. Only write tasks whose meaningful fields actually changed (WHERE guard avoids redundant rows_written)
       let syncedCount = 0;
+      let writtenCount = 0;
       if (Array.isArray(body.tasks) && body.tasks.length > 0) {
         for (const t of body.tasks) {
           const cid = (t.conversationId || "").trim();
           if (!cid) continue;
-          this.ctx.storage.sql.exec(
+          const cursor = this.ctx.storage.sql.exec(
             `INSERT INTO remote_tasks (
               node_id, conversation_id, alias, source, status, cwd, model_name,
               last_user_input, subscriptions, last_seen_at, updated_at, synced_at
@@ -480,7 +482,14 @@ export class TaskBusRelay extends DurableObject<Env> {
               subscriptions = excluded.subscriptions,
               last_seen_at = excluded.last_seen_at,
               updated_at = excluded.updated_at,
-              synced_at = excluded.synced_at`,
+              synced_at = excluded.synced_at
+            WHERE remote_tasks.alias != excluded.alias
+               OR remote_tasks.source != excluded.source
+               OR remote_tasks.status != excluded.status
+               OR remote_tasks.cwd != excluded.cwd
+               OR remote_tasks.model_name != excluded.model_name
+               OR remote_tasks.last_user_input != excluded.last_user_input
+               OR remote_tasks.subscriptions != excluded.subscriptions`,
             nodeId,
             cid,
             (t.alias || "").trim(),
@@ -495,8 +504,11 @@ export class TaskBusRelay extends DurableObject<Env> {
             nowMs
           );
           syncedCount++;
+          if (cursor.rowsWritten > 0) {
+            writtenCount++;
+          }
         }
-        if (syncedCount > 0) {
+        if (writtenCount > 0) {
           this.tasksVersion++;
         }
       }
@@ -528,10 +540,10 @@ export class TaskBusRelay extends DurableObject<Env> {
         };
       });
 
-      // 3. Return peer tasks only if version changed (or caller hasn't synced yet)
+      // 3. Return peer tasks only if not skipped and version changed (or caller hasn't synced yet)
       const clientVer = Number(body.lastTasksVersion || 0);
       let peerTasks: Record<string, unknown>[] | null = null;
-      if (clientVer !== this.tasksVersion) {
+      if (!body.skipPeerTasks && clientVer !== this.tasksVersion) {
         const otherRows = this.ctx.storage.sql
           .exec<{
             node_id: string;
@@ -578,6 +590,7 @@ export class TaskBusRelay extends DurableObject<Env> {
       return Response.json({
         ok: true,
         syncedCount,
+        writtenCount,
         tasksVersion: this.tasksVersion,
         nodes,
         peerTasks,
@@ -667,7 +680,14 @@ export class TaskBusRelay extends DurableObject<Env> {
             subscriptions = excluded.subscriptions,
             last_seen_at = excluded.last_seen_at,
             updated_at = excluded.updated_at,
-            synced_at = excluded.synced_at`,
+            synced_at = excluded.synced_at
+          WHERE remote_tasks.alias != excluded.alias
+             OR remote_tasks.source != excluded.source
+             OR remote_tasks.status != excluded.status
+             OR remote_tasks.cwd != excluded.cwd
+             OR remote_tasks.model_name != excluded.model_name
+             OR remote_tasks.last_user_input != excluded.last_user_input
+             OR remote_tasks.subscriptions != excluded.subscriptions`,
           nodeId,
           cid,
           (t.alias || "").trim(),
@@ -1101,36 +1121,8 @@ export class TaskBusRelay extends DurableObject<Env> {
       return Response.json({ ok: true, cmdUuid, status });
     }
 
-    if (path === "/api/bundle") {
-      if (request.method === "PUT") {
-        const buf = await request.arrayBuffer();
-        if (buf.byteLength === 0 || buf.byteLength > 2 * 1024 * 1024) {
-          return Response.json({ ok: false, error: "Invalid bundle size" }, { status: 400 });
-        }
-        await this.ctx.storage.put("mac_bundle_tar_gz", buf);
-        return Response.json({ ok: true, bytes: buf.byteLength });
-      }
-      if (request.method === "GET") {
-        const buf = await this.ctx.storage.get<ArrayBuffer>("mac_bundle_tar_gz");
-        if (!buf) {
-          return Response.json({ ok: false, error: "No bundle uploaded" }, { status: 404 });
-        }
-        return new Response(buf, {
-          status: 200,
-          headers: {
-            "Content-Type": "application/gzip",
-            "Content-Disposition": 'attachment; filename="mac-task-bus-bundle.tar.gz"',
-          },
-        });
-      }
-      if (request.method === "DELETE") {
-        await this.ctx.storage.delete("mac_bundle_tar_gz");
-        return Response.json({ ok: true, deleted: true });
-      }
-    }
-
     return Response.json(
-      { ok: false, error: "Not found", path, method: request.method, ver: "2.2" },
+      { ok: false, error: "Not found", path, method: request.method, ver: "2.3" },
       { status: 404 }
     );
   }
@@ -1197,7 +1189,7 @@ export default {
       return Response.json({
         ok: true,
         service: "task-bus-relay",
-        ver: "2.2",
+        ver: "2.3",
         time: new Date().toISOString(),
       });
     }
