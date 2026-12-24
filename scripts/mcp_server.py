@@ -88,7 +88,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "send_task_message",
         "description": (
             "向另一个独立任务（支持 conversationId、前 6+ 位前缀或 alias）、频道或全部活跃任务主动投递消息。"
-            "默认开启 autoWake=true（空闲 CLI 或 Antigravity App 目标会自动唤醒）；点对点发送时会自动比对发件任务与目标任务的模型及推理强度（modelName），若不一致会在返回中附带 modelMismatch 告警，需向用户报告。"
+            "默认开启 autoWake=true（空闲 CLI 或 Antigravity App 目标会自动唤醒）。"
         ),
         "inputSchema": {
             "type": "object",

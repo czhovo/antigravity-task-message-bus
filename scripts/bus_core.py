@@ -1219,22 +1219,6 @@ def _notify_macos_if_needed(from_label: str, subject: str, target_id: str) -> No
         pass
 
 
-def _build_model_mismatch(from_model: str, target_model: str) -> dict[str, Any] | None:
-    """Return a structured warning dict when sender and target have different model/reasoning settings."""
-    f_m = (from_model or "").strip()
-    t_m = (target_model or "").strip()
-    if not f_m or not t_m:
-        return None
-    if f_m.lower() == t_m.lower():
-        return None
-    return {
-        "matched": False,
-        "fromModel": f_m,
-        "targetModel": t_m,
-        "warning": f"目标任务的模型/推理强度设置（{t_m}）与当前任务（{f_m}）不一致，请向用户报告。",
-    }
-
-
 def send_message(
     *,
     from_conversation_id: str,
@@ -1280,11 +1264,10 @@ def send_message(
         conn.execute("BEGIN IMMEDIATE")
 
         sender_row = conn.execute(
-            "SELECT alias, model_name FROM tasks WHERE conversation_id = ?",
+            "SELECT alias FROM tasks WHERE conversation_id = ?",
             (from_conversation_id,),
         ).fetchone()
         from_alias = (sender_row["alias"] or "") if sender_row else ""
-        from_model = (sender_row["model_name"] or "") if sender_row else ""
 
         target_row: sqlite3.Row | None = None
         if target_type == "task":
@@ -1594,12 +1577,7 @@ def send_message(
                     (json.dumps(wake_action, ensure_ascii=False), msg_id),
                 )
 
-    model_mismatch = (
-        _build_model_mismatch(from_model, str(target_row_dict.get("modelName") or ""))
-        if target_type == "task" and target_row_dict
-        else None
-    )
-    result: dict[str, Any] = {
+    return {
         "ok": True,
         "messageId": msg_id,
         "messageUuid": msg_uuid,
@@ -1611,9 +1589,6 @@ def send_message(
         "delivery": wake_action,
         "createdAt": now_iso,
     }
-    if model_mismatch is not None:
-        result["modelMismatch"] = model_mismatch
-    return result
 
 
 def pull_pending_messages(
@@ -1847,11 +1822,10 @@ def wake_task(
     with _connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         sender_row = conn.execute(
-            "SELECT alias, model_name FROM tasks WHERE conversation_id = ?",
+            "SELECT alias FROM tasks WHERE conversation_id = ?",
             (from_conversation_id,),
         ).fetchone()
         from_alias = (sender_row["alias"] or "") if sender_row else ""
-        from_model = (sender_row["model_name"] or "") if sender_row else ""
 
         target_row = resolve_task(conn, target, node_id=explicit_node or local_node)
         if target_row is None:
@@ -1878,12 +1852,6 @@ def wake_task(
         target_id = target_row["conversation_id"]
         target_dict = _task_row_to_dict(target_row)
         src = target_dict["source"]
-        model_mismatch = _build_model_mismatch(from_model, str(target_dict.get("modelName") or ""))
-
-        def _attach_mismatch(resp: dict[str, Any]) -> dict[str, Any]:
-            if model_mismatch is not None:
-                resp["modelMismatch"] = model_mismatch
-            return resp
 
         pending_row = conn.execute(
             """
@@ -1898,7 +1866,7 @@ def wake_task(
 
         if not force and pending_row is None:
             conn.execute("COMMIT")
-            return _attach_mismatch({
+            return {
                 "ok": True,
                 "target": target_id,
                 "delivery": {
@@ -1906,13 +1874,13 @@ def wake_task(
                     "mode": "no_pending_messages",
                     "note": "目标任务当前没有待处理的未读消息，无需发送唤醒（如需强制唤醒请传 force=true）。",
                 },
-            })
+            }
 
         if not force and src == "app":
             ls_state = query_conversation_run_state(target_id)
             if ls_state.get("available") and ls_state.get("runState") in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
                 conn.execute("COMMIT")
-                return _attach_mismatch({
+                return {
                     "ok": True,
                     "target": target_id,
                     "delivery": {
@@ -1921,12 +1889,12 @@ def wake_task(
                         "runState": ls_state.get("runState"),
                         "note": f"官方 ConversationService 确认目标会话正在运行（{ls_state.get('runState')}），无需唤醒（如需强制唤醒请传 force=true）。",
                     },
-                })
+                }
 
         last_wake_at = float(target_row["last_wake_at"] or 0.0)
         if not force and (now - last_wake_at < WAKE_COOLDOWN_SECONDS):
             conn.execute("COMMIT")
-            return _attach_mismatch({
+            return {
                 "ok": True,
                 "target": target_id,
                 "delivery": {
@@ -1934,7 +1902,7 @@ def wake_task(
                     "mode": f"{src}_wake_cooldown",
                     "note": "目标任务处于唤醒冷却期内。",
                 },
-            })
+            }
 
         latest_msg_id = int(pending_row["id"]) if pending_row else None
         eff_subject = (subject or "").strip() or (
@@ -1978,7 +1946,7 @@ def wake_task(
                 (json.dumps(delivery, ensure_ascii=False), latest_msg_id),
             )
 
-    return _attach_mismatch({"ok": True, "target": target_id, "messageId": latest_msg_id, "delivery": delivery})
+    return {"ok": True, "target": target_id, "messageId": latest_msg_id, "delivery": delivery}
 
 
 def ingest_remote_message(

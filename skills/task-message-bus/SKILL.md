@@ -29,7 +29,6 @@ description: Use when sending proactive messages between independent Antigravity
 - `send_task_message`：投递本机或跨机消息。
   - `targetType: "task"`：点对点投递，**节点标签只写一处、严禁在 `target` 和 `targetNode` 重复填写**——推荐直接填 `target: "<nodeId>:<alias或id>"`（如 `mac:mac-coord`、`win:win-coord`）且**不传 `targetNode`**；或传不带前缀的 `target: "<alias或id>"` 配合 `targetNode: "mac" | "win"`。
   - `autoWake`：默认 `true`（自动唤醒空闲 App / CLI 目标）；除非用户明确要求静默入队，否则保持默认开启。
-  - **模型与推理强度核对**：点对点发送或调用 `wake_task` 时，插件会自动比对发件任务与目标任务的 `modelName`（含模型与推理强度）；若不一致会在返回体中附带 `modelMismatch` 告警，收到后必须向用户报告。
   - `targetType: "channel"`：向订阅了 `target` 频道的所有节点独立任务组播。
   - `targetType: "broadcast"`：向全部节点其他活跃任务广播。
   - `priority`: `"normal"` 或 `"urgent"`（置顶优先投递）。
