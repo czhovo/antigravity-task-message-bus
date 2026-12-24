@@ -24,7 +24,7 @@ RUNNING_FRESH_SECONDS = 120
 WAKE_COOLDOWN_SECONDS = 10
 DEFAULT_DELIVERY_GRACE_SECONDS = 3.0
 SWEEP_WAKE_COOLDOWN_SECONDS = 20.0
-MAX_SWEEP_WAKE_ATTEMPTS = 3
+MAX_SWEEP_WAKE_ATTEMPTS = 1
 
 
 def get_local_node_id() -> str:
@@ -381,6 +381,87 @@ def _has_pending_app_wake_file(conversation_id: str) -> bool:
     except Exception:
         pass
     return False
+
+
+def _read_app_wake_result(wake_id: str) -> dict[str, Any]:
+    wid = str(wake_id or "").strip()
+    if not wid or any(ch in wid for ch in ("/", "\\", "..")):
+        return {}
+    path = os.path.join(get_app_wake_results_dir(), f"{wid}.json")
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _check_target_busy_for_wake(
+    conversation_id: str,
+    target_src: str,
+    *,
+    task_status: str = "",
+    task_last_seen_at: float = 0.0,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Determine if a target session is actively running or waiting on background tasks
+    so we MUST NOT inject a wake message into its queue.
+    Returns (suppress_action_or_None, ls_state).
+    """
+    ls_state = (
+        query_conversation_run_state(conversation_id)
+        if target_src == "app"
+        else {"available": False, "runState": ""}
+    )
+    if ls_state.get("available") and ls_state.get("runState") in (
+        "RUN_STATE_RUNNING",
+        "RUN_STATE_CANCELLING",
+    ):
+        return (
+            {
+                "attempted": False,
+                "woken": False,
+                "mode": "ls_running_no_wake",
+                "runState": ls_state.get("runState"),
+                "note": f"官方 ConversationService 确认目标会话正在运行（{ls_state.get('runState')}），无需发唤醒，当前步骤结束后将由钩子自动注入。",
+            },
+            ls_state,
+        )
+
+    # Even when GetConversation reports RUN_STATE_IDLE, a session waiting on a background task /
+    # subagent / timer still queues any user prompt until the background task finishes.
+    now = time.time()
+    if str(task_status or "").strip() == "waiting_bg" and (
+        task_last_seen_at <= 0.0 or (now - float(task_last_seen_at)) < 7200.0
+    ):
+        return (
+            {
+                "attempted": False,
+                "woken": False,
+                "mode": "waiting_background_task_no_wake",
+                "reason": "task_status_waiting_bg",
+                "runState": ls_state.get("runState", ""),
+                "note": "目标任务正在等待后台任务/子代理/定时器结束（Stop.fullyIdle=False），不发唤醒，后台完成唤醒后将由钩子自动注入。",
+            },
+            ls_state,
+        )
+
+    rt = inspect_target_runtime_state(conversation_id, target_src)
+    if rt.get("state") == "waiting_bg":
+        return (
+            {
+                "attempted": False,
+                "woken": False,
+                "mode": "waiting_background_task_no_wake",
+                "runtimeCheck": rt,
+                "runState": ls_state.get("runState", ""),
+                "note": "目标会话 transcript 存在运行中的后台任务/子代理/定时器，不发唤醒，待其完成后将由钩子自动注入。",
+            },
+            ls_state,
+        )
+
+    return None, ls_state
 
 
 def _cancel_pending_app_wakes(conversation_id: str, *, via_event: str) -> int:
@@ -1138,6 +1219,22 @@ def _notify_macos_if_needed(from_label: str, subject: str, target_id: str) -> No
         pass
 
 
+def _build_model_mismatch(from_model: str, target_model: str) -> dict[str, Any] | None:
+    """Return a structured warning dict when sender and target have different model/reasoning settings."""
+    f_m = (from_model or "").strip()
+    t_m = (target_model or "").strip()
+    if not f_m or not t_m:
+        return None
+    if f_m.lower() == t_m.lower():
+        return None
+    return {
+        "matched": False,
+        "fromModel": f_m,
+        "targetModel": t_m,
+        "warning": f"目标任务的模型/推理强度设置（{t_m}）与当前任务（{f_m}）不一致，请向用户报告。",
+    }
+
+
 def send_message(
     *,
     from_conversation_id: str,
@@ -1183,10 +1280,11 @@ def send_message(
         conn.execute("BEGIN IMMEDIATE")
 
         sender_row = conn.execute(
-            "SELECT alias FROM tasks WHERE conversation_id = ?",
+            "SELECT alias, model_name FROM tasks WHERE conversation_id = ?",
             (from_conversation_id,),
         ).fetchone()
         from_alias = (sender_row["alias"] or "") if sender_row else ""
+        from_model = (sender_row["model_name"] or "") if sender_row else ""
 
         target_row: sqlite3.Row | None = None
         if target_type == "task":
@@ -1327,15 +1425,24 @@ def send_message(
     from_label = f"{from_alias} ({from_conversation_id[:8]})" if from_alias else (from_conversation_id[:8] or "external")
     if should_check_wake:
         save_ls_endpoint_from_env()
-        ls_state = query_conversation_run_state(target_value) if target_src == "app" else {"available": False, "runState": ""}
-        if ls_state.get("available") and ls_state.get("runState") in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
-            wake_action = {
-                "attempted": False,
-                "woken": False,
-                "mode": "ls_running_no_wake",
-                "runState": ls_state.get("runState"),
-                "note": f"官方 ConversationService 确认目标会话正在运行（{ls_state.get('runState')}），无需发唤醒，当前步骤结束后将由钩子自动注入。",
-            }
+        t_status_now = ""
+        t_last_seen_now = 0.0
+        with _connect() as conn_st:
+            tr_st = conn_st.execute(
+                "SELECT status, last_seen_at FROM tasks WHERE conversation_id = ?",
+                (target_value,),
+            ).fetchone()
+            if tr_st is not None:
+                t_status_now = str(tr_st["status"] or "")
+                t_last_seen_now = float(tr_st["last_seen_at"] or 0.0)
+        busy_action, ls_state = _check_target_busy_for_wake(
+            target_value,
+            target_src,
+            task_status=t_status_now,
+            task_last_seen_at=t_last_seen_now,
+        )
+        if busy_action is not None:
+            wake_action = busy_action
         else:
             was_delivered = False
             del_info: dict[str, Any] = {}
@@ -1487,7 +1594,12 @@ def send_message(
                     (json.dumps(wake_action, ensure_ascii=False), msg_id),
                 )
 
-    return {
+    model_mismatch = (
+        _build_model_mismatch(from_model, str(target_row_dict.get("modelName") or ""))
+        if target_type == "task" and target_row_dict
+        else None
+    )
+    result: dict[str, Any] = {
         "ok": True,
         "messageId": msg_id,
         "messageUuid": msg_uuid,
@@ -1499,6 +1611,9 @@ def send_message(
         "delivery": wake_action,
         "createdAt": now_iso,
     }
+    if model_mismatch is not None:
+        result["modelMismatch"] = model_mismatch
+    return result
 
 
 def pull_pending_messages(
@@ -1732,10 +1847,11 @@ def wake_task(
     with _connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         sender_row = conn.execute(
-            "SELECT alias FROM tasks WHERE conversation_id = ?",
+            "SELECT alias, model_name FROM tasks WHERE conversation_id = ?",
             (from_conversation_id,),
         ).fetchone()
         from_alias = (sender_row["alias"] or "") if sender_row else ""
+        from_model = (sender_row["model_name"] or "") if sender_row else ""
 
         target_row = resolve_task(conn, target, node_id=explicit_node or local_node)
         if target_row is None:
@@ -1762,6 +1878,12 @@ def wake_task(
         target_id = target_row["conversation_id"]
         target_dict = _task_row_to_dict(target_row)
         src = target_dict["source"]
+        model_mismatch = _build_model_mismatch(from_model, str(target_dict.get("modelName") or ""))
+
+        def _attach_mismatch(resp: dict[str, Any]) -> dict[str, Any]:
+            if model_mismatch is not None:
+                resp["modelMismatch"] = model_mismatch
+            return resp
 
         pending_row = conn.execute(
             """
@@ -1776,7 +1898,7 @@ def wake_task(
 
         if not force and pending_row is None:
             conn.execute("COMMIT")
-            return {
+            return _attach_mismatch({
                 "ok": True,
                 "target": target_id,
                 "delivery": {
@@ -1784,13 +1906,13 @@ def wake_task(
                     "mode": "no_pending_messages",
                     "note": "目标任务当前没有待处理的未读消息，无需发送唤醒（如需强制唤醒请传 force=true）。",
                 },
-            }
+            })
 
         if not force and src == "app":
             ls_state = query_conversation_run_state(target_id)
             if ls_state.get("available") and ls_state.get("runState") in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
                 conn.execute("COMMIT")
-                return {
+                return _attach_mismatch({
                     "ok": True,
                     "target": target_id,
                     "delivery": {
@@ -1799,12 +1921,12 @@ def wake_task(
                         "runState": ls_state.get("runState"),
                         "note": f"官方 ConversationService 确认目标会话正在运行（{ls_state.get('runState')}），无需唤醒（如需强制唤醒请传 force=true）。",
                     },
-                }
+                })
 
         last_wake_at = float(target_row["last_wake_at"] or 0.0)
         if not force and (now - last_wake_at < WAKE_COOLDOWN_SECONDS):
             conn.execute("COMMIT")
-            return {
+            return _attach_mismatch({
                 "ok": True,
                 "target": target_id,
                 "delivery": {
@@ -1812,7 +1934,7 @@ def wake_task(
                     "mode": f"{src}_wake_cooldown",
                     "note": "目标任务处于唤醒冷却期内。",
                 },
-            }
+            })
 
         latest_msg_id = int(pending_row["id"]) if pending_row else None
         eff_subject = (subject or "").strip() or (
@@ -1856,7 +1978,7 @@ def wake_task(
                 (json.dumps(delivery, ensure_ascii=False), latest_msg_id),
             )
 
-    return {"ok": True, "target": target_id, "messageId": latest_msg_id, "delivery": delivery}
+    return _attach_mismatch({"ok": True, "target": target_id, "messageId": latest_msg_id, "delivery": delivery})
 
 
 def ingest_remote_message(
@@ -2025,14 +2147,24 @@ def ingest_remote_message(
 
         def _deferred_remote_wake() -> None:
             try:
-                ls_state = query_conversation_run_state(target_value) if target_src_async == "app" else {"available": False, "runState": ""}
-                if ls_state.get("available") and ls_state.get("runState") in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
-                    res_obj: dict[str, Any] = {
-                        "attempted": False,
-                        "woken": False,
-                        "mode": "ls_running_no_wake",
-                        "runState": ls_state.get("runState"),
-                    }
+                t_status_now = ""
+                t_last_seen_now = 0.0
+                with _connect() as c_st:
+                    tr_st = c_st.execute(
+                        "SELECT status, last_seen_at FROM tasks WHERE conversation_id = ?",
+                        (target_value,),
+                    ).fetchone()
+                    if tr_st is not None:
+                        t_status_now = str(tr_st["status"] or "")
+                        t_last_seen_now = float(tr_st["last_seen_at"] or 0.0)
+                busy_action, ls_state = _check_target_busy_for_wake(
+                    target_value,
+                    target_src_async,
+                    task_status=t_status_now,
+                    task_last_seen_at=t_last_seen_now,
+                )
+                if busy_action is not None:
+                    res_obj: dict[str, Any] = busy_action
                 else:
                     if ls_state.get("available") and ls_state.get("runState") == "RUN_STATE_IDLE":
                         del_info = _get_delivery_info(msg_id, target_value)
@@ -2228,15 +2360,49 @@ def sweep_undelivered_wakes(*, limit: int = 20) -> list[dict[str, Any]]:
         attempts = int(prev_wake.get("sweepAttempts") or 0)
         if attempts >= MAX_SWEEP_WAKE_ATTEMPTS:
             continue
-        bridge_reason = str((prev_wake.get("bridgeResult") or {}).get("reason") or "")
-        if bridge_reason in ("target_conversation_not_found_or_not_activated", "wake_entered_queue_and_removed"):
+        prev_mode = str(prev_wake.get("mode") or "")
+        # Never spam duplicate wakes for a message that has already dispatched an active wake
+        if prev_wake.get("attempted") is True and prev_mode in (
+            "app_woken_actively",
+            "app_wake_queued",
+            "cli_woken_actively",
+        ):
+            continue
+        bridge_res = prev_wake.get("bridgeResult") if isinstance(prev_wake.get("bridgeResult"), dict) else {}
+        if not bridge_res and prev_wake.get("wakeId"):
+            bridge_res = _read_app_wake_result(str(prev_wake.get("wakeId") or ""))
+        bridge_reason = str(bridge_res.get("reason") or "")
+        if bridge_reason in (
+            "target_conversation_not_found_or_not_activated",
+            "wake_entered_queue_and_removed",
+            "target_waiting_background_task",
+            "submitted_via_hidden_pane",
+            "submitted_via_app_ui_fallback",
+        ):
             continue
         if _has_pending_app_wake_file(recipient_id):
             continue
 
-        # Query authoritative runState first before waking an App session
-        ls_state = query_conversation_run_state(recipient_id)
-        if ls_state.get("available") and ls_state.get("runState") in ("RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"):
+        # Check authoritative runState AND background-task waiting state before waking
+        t_src_hint = "app"
+        t_status_hint = ""
+        t_last_seen_hint = 0.0
+        with _connect() as conn_hint:
+            tr_h = conn_hint.execute(
+                "SELECT source, status, last_seen_at FROM tasks WHERE conversation_id = ?",
+                (recipient_id,),
+            ).fetchone()
+            if tr_h is not None:
+                t_src_hint = str(tr_h["source"] or "app")
+                t_status_hint = str(tr_h["status"] or "")
+                t_last_seen_hint = float(tr_h["last_seen_at"] or 0.0)
+        busy_action, _ls_state = _check_target_busy_for_wake(
+            recipient_id,
+            t_src_hint,
+            task_status=t_status_hint,
+            task_last_seen_at=t_last_seen_hint,
+        )
+        if busy_action is not None:
             continue
 
         target_src = ""

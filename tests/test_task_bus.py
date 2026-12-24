@@ -216,6 +216,7 @@ def main() -> None:
                         "fromConversationId": "aaaaaaaa-1111-2222-3333-444444444444",
                         "target": "backend",
                         "body": "等一下，补充一个字段校验",
+                        "autoWake": False,
                     },
                 },
             }
@@ -415,6 +416,10 @@ def main() -> None:
         os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "test-csrf-token"
         assert bc._normalize_ls_address(f"localhost:{ls_port}") == f"127.0.0.1:{ls_port}"
         assert bc.save_ls_endpoint_from_env() is True
+        # modelMismatch helper check
+        mm_diff = bc._build_model_mismatch("gemini-4-neon-medium", "gemini-4-neon-high")
+        assert mm_diff and mm_diff["matched"] is False, mm_diff
+        assert bc._build_model_mismatch("Gemini-4-Neon-Medium", "gemini-4-neon-medium") is None
         # Overwriting with an unreachable dead port must be rejected
         os.environ["ANTIGRAVITY_LS_ADDRESS"] = "localhost:1"
         assert bc.save_ls_endpoint_from_env() is False

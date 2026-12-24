@@ -5,11 +5,11 @@ description: Use when sending proactive messages between independent Antigravity
 
 # Task Message Bus
 
-`task-message-bus` 通过 Antigravity 生命周期钩子（`SessionStart` / `PreInvocation` / `PostInvocation` / `Stop`）、共享 SQLite WAL 消息总线以及跨机双通道守护进程（`relay_daemon.py`），实现**本机与跨机（例如 Windows `win` ↔ Mac `mac`）**完全独立任务之间的主动消息投递与唤醒。
+`task-message-bus` 通过 Antigravity 生命周期钩子（`SessionStart` / `PreInvocation` / `PostInvocation` / `Stop`）、共享 SQLite WAL 消息总线以及跨机双通道守护进程（`relay_daemon.py`），实现**本机与跨机（Windows `win` ↔ Mac `mac`）**完全独立任务之间的主动消息投递与唤醒。
 
 ## 工作机制
 
-1. **自动登记与跨机同步**：所有启用本插件的独立任务在生命周期钩子触发时，会自动将自身 `conversationId`、`nodeId`、来源（`app` / `cli` / `ide`）、运行状态（`running` / `idle`）、工作目录与最近输入登记到共享总线（`~/.gemini/antigravity/task_bus/bus.sqlite3`）。开启 `relay.json` 后，`relay_daemon.py` 会自动同步各节点的任务列表与最新局域网 IP。
+1. **自动登记与跨机同步**：所有启用本插件的独立任务在生命周期钩子触发时，会自动将自身 `conversationId`、`nodeId`、来源（`app` / `cli` / `ide`）、运行状态（`running` / `idle`）、工作目录与最近输入登记到共享总线（`~/.gemini/antigravity/task_bus/bus.sqlite3`）。开启 `relay.json` 后，`relay_daemon.py` 会定期同步各节点的任务列表与最新局域网 IP。
 2. **双通道跨机路由（LAN 优先 + Cloudflare 自动回退）**：
    - 发往远端节点（如 `mac:<alias或id>`、`win:<alias或id>`，或直接填已同步的远端任务 `conversationId` / 唯一 `alias`）时，优先以短超时（~1.2s）直连对端局域网 HTTP 端口（默认 `18765`，Bearer Token 鉴权），实现毫秒级直达；
    - 不在同一局域网或对端局域网不可达时，自动无缝回退至私有 Cloudflare Workers + Durable Object 中继（`https://task-bus-relay.<your-subdomain>.workers.dev`），待对端上线后自动拉取并按 `msg_uuid` 幂等去重。
@@ -27,11 +27,13 @@ description: Use when sending proactive messages between independent Antigravity
 - `list_tasks`：查看本机及远端已知独立任务（`nodeId`、`isRemote`、`conversationId`、`alias`、`source`、`status`、`subscriptions`、`lastUserInput`），支持按 `node`（如 `mac` / `win`）、`source`、`onlyRunning` 筛选。
 - `register_task`：为当前任务设置唯一别名（`alias`）或增删订阅频道（`subscriptions` / `addSubscriptions` / `removeSubscriptions`）。
 - `send_task_message`：投递本机或跨机消息。
-  - `targetType: "task"`：点对点投递，`target` 可填完整 `conversationId`、前 6+ 位前缀、`alias`，或显式跨机格式 `<nodeId>:<alias或id>`（如 `mac:mac-coord`）；也可显式传 `targetNode`。
+  - `targetType: "task"`：点对点投递，**节点标签只写一处、严禁在 `target` 和 `targetNode` 重复填写**——推荐直接填 `target: "<nodeId>:<alias或id>"`（如 `mac:mac-coord`、`win:win-coord`）且**不传 `targetNode`**；或传不带前缀的 `target: "<alias或id>"` 配合 `targetNode: "mac" | "win"`。
+  - `autoWake`：默认 `true`（自动唤醒空闲 App / CLI 目标）；除非用户明确要求静默入队，否则保持默认开启。
+  - **模型与推理强度核对**：点对点发送或调用 `wake_task` 时，插件会自动比对发件任务与目标任务的 `modelName`（含模型与推理强度）；若不一致会在返回体中附带 `modelMismatch` 告警，收到后必须向用户报告。
   - `targetType: "channel"`：向订阅了 `target` 频道的所有节点独立任务组播。
   - `targetType: "broadcast"`：向全部节点其他活跃任务广播。
   - `priority`: `"normal"` 或 `"urgent"`（置顶优先投递）。
-- `create_task`：基于 Antigravity 原生 `product.v1.ConversationService/CreateConversation` 接口在本机或远端节点（`targetNode: "mac" | "win"`）创建新的独立 Antigravity App 会话（可选 `title`、`prompt`、`model`、`projectId`、`environmentId`、`tags`、`alias`、`subscriptions`），自动写入目标总线并即时缓存至发件端本地（跨机 LAN 短探活直连优先，不在局域网自动回退 Cloudflare Workers 命令中继）。
+- `create_task`：基于 Antigravity 原生 `product.v1.ConversationService/CreateConversation` 接口在本机或远端节点（`targetNode: "mac" | "win"`）创建新的独立 Antigravity App 会话（可选 `title`、`prompt`、`model`、`projectId`、`environmentId`、`tags`、`alias`、`subscriptions`），自动写入目标总线并即时同步到发件端本地缓存（跨机 LAN 优先，不在局域网自动回退 Cloudflare Workers 命令中继）。
 - `check_messages`：手动立即拉取当前任务的未读消息（日常无需调用，钩子会自动注入）。
 - `get_message_history`：查看近期收发记录、跨机传输通道（`lan` / `cloudflare`）、投递状态及唤醒结果。
 

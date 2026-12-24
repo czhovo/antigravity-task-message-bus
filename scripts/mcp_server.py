@@ -88,7 +88,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "send_task_message",
         "description": (
             "向另一个独立任务（支持 conversationId、前 6+ 位前缀或 alias）、频道或全部活跃任务主动投递消息。"
-            "运行中的目标任务会通过钩子自动实时收到；若目标是已空闲的 CLI（agy）会话且 autoWake=true，发送方会自动拉起 agy --conversation 主动唤醒它。"
+            "默认开启 autoWake=true（空闲 CLI 或 Antigravity App 目标会自动唤醒）；点对点发送时会自动比对发件任务与目标任务的模型及推理强度（modelName），若不一致会在返回中附带 modelMismatch 告警，需向用户报告。"
         ),
         "inputSchema": {
             "type": "object",
@@ -125,7 +125,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "autoWake": {
                     "type": "boolean",
-                    "description": "当目标为已空闲的 CLI 会话时是否由发送方自动唤醒（默认 true）。",
+                    "description": "当目标会话（App 或 CLI）空闲时是否自动唤醒（默认 true；除非用户明确要求静默入队，否则请保持开启）。",
                 },
                 "metadata": {
                     "type": "object",
