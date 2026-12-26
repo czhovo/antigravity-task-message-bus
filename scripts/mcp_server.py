@@ -121,7 +121,7 @@ TOOLS: list[dict[str, Any]] = [
                 "priority": {
                     "type": "string",
                     "enum": ["normal", "urgent"],
-                    "description": "消息优先级：normal（默认）或 urgent（置顶优先投递）。",
+                    "description": "消息模式：normal（默认，普通模式——目标等待外部/后台任务时不发唤醒，待外部任务结束后由钩子自动处理；空闲目标正常唤醒）或 urgent（紧急模式——置顶投递，目标等待外部/后台任务时立即发送插队唤醒消息 Alt+Enter/Steer 立即处理）。",
                 },
                 "autoWake": {
                     "type": "boolean",

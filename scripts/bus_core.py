@@ -404,9 +404,13 @@ def _check_target_busy_for_wake(
     *,
     task_status: str = "",
     task_last_seen_at: float = 0.0,
+    priority: str = "normal",
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """Determine if a target session is actively running or waiting on background tasks
-    so we MUST NOT inject a wake message into its queue.
+    """Determine if a target session should suppress active wake-up:
+    - RUN_STATE_RUNNING / CANCELLING: always suppress (current turn will hit hooks shortly).
+    - Waiting on external/background task (waiting_bg):
+        * priority == 'normal': suppress wake completely (wait for external task to finish, then hooks deliver).
+        * priority == 'urgent': allow active steer/interrupt wake so frontend sends Alt+Enter / Steer immediately.
     Returns (suppress_action_or_None, ls_state).
     """
     ls_state = (
@@ -429,37 +433,36 @@ def _check_target_busy_for_wake(
             ls_state,
         )
 
-    # Even when GetConversation reports RUN_STATE_IDLE, a session waiting on a background task /
-    # subagent / timer still queues any user prompt until the background task finishes.
-    now = time.time()
-    if str(task_status or "").strip() == "waiting_bg" and (
-        task_last_seen_at <= 0.0 or (now - float(task_last_seen_at)) < 7200.0
-    ):
-        return (
-            {
-                "attempted": False,
-                "woken": False,
-                "mode": "waiting_background_task_no_wake",
-                "reason": "task_status_waiting_bg",
-                "runState": ls_state.get("runState", ""),
-                "note": "目标任务正在等待后台任务/子代理/定时器结束（Stop.fullyIdle=False），不发唤醒，后台完成唤醒后将由钩子自动注入。",
-            },
-            ls_state,
-        )
-
-    rt = inspect_target_runtime_state(conversation_id, target_src)
-    if rt.get("state") == "waiting_bg":
-        return (
-            {
-                "attempted": False,
-                "woken": False,
-                "mode": "waiting_background_task_no_wake",
-                "runtimeCheck": rt,
-                "runState": ls_state.get("runState", ""),
-                "note": "目标会话 transcript 存在运行中的后台任务/子代理/定时器，不发唤醒，待其完成后将由钩子自动注入。",
-            },
-            ls_state,
-        )
+    is_urgent = str(priority or "normal").strip().lower() == "urgent"
+    if not is_urgent:
+        now = time.time()
+        if str(task_status or "").strip() == "waiting_bg" and (
+            task_last_seen_at <= 0.0 or (now - float(task_last_seen_at)) < 7200.0
+        ):
+            return (
+                {
+                    "attempted": False,
+                    "woken": False,
+                    "mode": "waiting_background_task_no_wake",
+                    "reason": "task_status_waiting_bg",
+                    "runState": ls_state.get("runState", ""),
+                    "note": "普通模式：目标正在等待外部/后台任务结束，不发送唤醒消息，待其完成后将由钩子自动处理（如需立即插队请使用 priority='urgent'）。",
+                },
+                ls_state,
+            )
+        rt = inspect_target_runtime_state(conversation_id, target_src)
+        if rt.get("state") == "waiting_bg":
+            return (
+                {
+                    "attempted": False,
+                    "woken": False,
+                    "mode": "waiting_background_task_no_wake",
+                    "runtimeCheck": rt,
+                    "runState": ls_state.get("runState", ""),
+                    "note": "普通模式：目标会话 transcript 存在运行中的外部/后台任务，不发送唤醒消息，待其完成后将由钩子自动处理（如需立即插队请使用 priority='urgent'）。",
+                },
+                ls_state,
+            )
 
     return None, ls_state
 
@@ -1103,11 +1106,15 @@ def _enqueue_app_wake(
     from_label: str,
     subject: str,
     wait_seconds: float = 3.5,
+    priority: str = "normal",
+    steer: bool = False,
 ) -> dict[str, Any]:
     queue_dir = get_app_wake_queue_dir()
     results_dir = get_app_wake_results_dir()
     now_ms = int(time.time() * 1000)
     wake_id = f"{now_ms}_{uuid.uuid4().hex[:8]}"
+    prio = "urgent" if str(priority or "normal").strip().lower() == "urgent" else "normal"
+    should_steer = bool(steer or prio == "urgent")
     wake_text = (
         f"[task-message-bus 唤醒] 收到来自独立任务 {from_label} 的新消息"
         + (f"（主题：{subject}）" if subject else "")
@@ -1119,6 +1126,8 @@ def _enqueue_app_wake(
         "messageId": message_id,
         "fromLabel": from_label,
         "subject": subject,
+        "priority": prio,
+        "steer": should_steer,
         "wakeText": wake_text,
         "createdAt": utc_now_iso(),
         "createdAtMs": now_ms,
@@ -1423,6 +1432,7 @@ def send_message(
             target_src,
             task_status=t_status_now,
             task_last_seen_at=t_last_seen_now,
+            priority=priority,
         )
         if busy_action is not None:
             wake_action = busy_action
@@ -1506,6 +1516,8 @@ def send_message(
                         from_label=from_label,
                         subject=(subject or "").strip(),
                         wait_seconds=wait_sec,
+                        priority=priority,
+                        steer=(priority == "urgent"),
                     )
                     if ls_state.get("available"):
                         wake_action["runState"] = ls_state.get("runState")
@@ -2130,6 +2142,7 @@ def ingest_remote_message(
                     target_src_async,
                     task_status=t_status_now,
                     task_last_seen_at=t_last_seen_now,
+                    priority=priority,
                 )
                 if busy_action is not None:
                     res_obj: dict[str, Any] = busy_action
@@ -2192,6 +2205,8 @@ def ingest_remote_message(
                                 from_label=from_label,
                                 subject=subject,
                                 wait_seconds=0.0,
+                                priority=priority,
+                                steer=(priority == "urgent"),
                             )
                             if ls_state.get("available"):
                                 res_obj["runState"] = ls_state.get("runState")
@@ -2291,7 +2306,7 @@ def sweep_undelivered_wakes(*, limit: int = 20) -> list[dict[str, Any]]:
         rows = conn.execute(
             """
             SELECT m.id, m.from_node, m.from_conversation_id, m.from_alias,
-                   m.subject, m.created_at, m.wake_result, d.recipient_id
+                   m.subject, m.priority, m.created_at, m.wake_result, d.recipient_id
             FROM deliveries d
             JOIN messages m ON m.id = d.msg_id
             WHERE d.status = 'pending'
@@ -2344,6 +2359,7 @@ def sweep_undelivered_wakes(*, limit: int = 20) -> list[dict[str, Any]]:
             "target_conversation_not_found_or_not_activated",
             "wake_entered_queue_and_removed",
             "target_waiting_background_task",
+            "wake_steered_immediately",
             "submitted_via_hidden_pane",
             "submitted_via_app_ui_fallback",
         ):
@@ -2364,11 +2380,13 @@ def sweep_undelivered_wakes(*, limit: int = 20) -> list[dict[str, Any]]:
                 t_src_hint = str(tr_h["source"] or "app")
                 t_status_hint = str(tr_h["status"] or "")
                 t_last_seen_hint = float(tr_h["last_seen_at"] or 0.0)
+        msg_priority = str(r["priority"] or "normal").strip().lower()
         busy_action, _ls_state = _check_target_busy_for_wake(
             recipient_id,
             t_src_hint,
             task_status=t_status_hint,
             task_last_seen_at=t_last_seen_hint,
+            priority=msg_priority,
         )
         if busy_action is not None:
             continue
@@ -2441,6 +2459,8 @@ def sweep_undelivered_wakes(*, limit: int = 20) -> list[dict[str, Any]]:
                 from_label=from_label,
                 subject=subj,
                 wait_seconds=0.0,
+                priority=msg_priority,
+                steer=(msg_priority == "urgent"),
             )
             wake_res["viaSweep"] = True
             wake_res["sweepAttempts"] = attempts + 1
